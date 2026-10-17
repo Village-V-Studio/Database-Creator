@@ -1,12 +1,15 @@
 package com.villagev.studio.dbc;
 
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Main {
     private static java.io.RandomAccessFile appLockFileStream;
+    private static final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     public static void main(String[] args) {
         System.out.println("Starting Database Creator v" + getVersion() + "...");
+
         try {
             java.io.File lockFile = new java.io.File("dbc.lock");
             appLockFileStream = new java.io.RandomAccessFile(lockFile, "rw");
@@ -23,14 +26,15 @@ public class Main {
             System.err.println("Only one instance is allowed to prevent database corruption and port conflicts.");
             System.exit(1);
         }
+
         com.villagev.studio.dbc.config.Manager configManager = new com.villagev.studio.dbc.config.Manager();
         configManager.loadConfig();
         com.villagev.studio.dbc.config.AppConfig config = configManager.getConfig();
 
         com.villagev.studio.dbc.core.LogManager.init(config.isLogs());
-
         System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", config.getLogLevel().toLowerCase());
         System.setProperty("org.slf4j.simpleLogger.log.ch.vorburger.exec.ManagedProcess", "off");
+
         try {
             java.time.ZoneId zoneId = java.time.ZoneId.of(config.getTimeZone());
             TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
@@ -52,6 +56,14 @@ public class Main {
         com.villagev.studio.dbc.core.Scheduler scheduler = new com.villagev.studio.dbc.core.Scheduler(configManager,
                 backupManager);
 
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (shuttingDown.compareAndSet(false, true)) {
+                System.out.println("\n[SHUTDOWN] Stopping scheduler and active databases safely...");
+                scheduler.stop();
+                dbManager.stopAll();
+            }
+        }, "dbc-shutdown-hook"));
+
         for (java.util.Map.Entry<String, com.villagev.studio.dbc.config.DatabaseConfig> entry : config.getDatabases()
                 .entrySet()) {
             if (entry.getValue().isAutoStart()) {
@@ -65,7 +77,10 @@ public class Main {
                 configManager, dbManager, backupManager);
         consoleManager.start();
 
-        scheduler.stop();
+        if (shuttingDown.compareAndSet(false, true)) {
+            scheduler.stop();
+            dbManager.stopAll();
+        }
         System.out.println("Goodbye!");
     }
 
@@ -74,20 +89,17 @@ public class Main {
         if (!"google-drive".equalsIgnoreCase(backupType) && !"gdrive".equalsIgnoreCase(backupType)) {
             return;
         }
-
         String rclonePath = config.getGoogleDrive().getRclonePath();
         java.io.File rcloneFile = new java.io.File(rclonePath);
         boolean isNameValid = rcloneFile.getName().equals("rclone") || rcloneFile.getName().equals("rclone.exe");
         boolean isPathValid = rclonePath.equals("rclone") || rclonePath.equals("rclone.exe")
                 || (rcloneFile.isAbsolute() && rcloneFile.exists());
-
         if (!isNameValid || !isPathValid) {
             System.out.println(
                     "\n[WARNING] Security: rclone-path must be 'rclone', 'rclone.exe', or a valid absolute path to the rclone executable.");
             System.out.println("[WARNING] Cloud backups to Google Drive will be disabled.\n");
             return;
         }
-
         try {
             Process process = new ProcessBuilder(rclonePath, "version")
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)

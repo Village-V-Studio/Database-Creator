@@ -26,7 +26,6 @@ public class AppConfig {
     @JsonProperty("server")
     private ServerConfig server = new ServerConfig();
 
-
     @JsonProperty("database")
     private Map<String, DatabaseConfig> databases = new HashMap<>();
 
@@ -85,7 +84,6 @@ public class AppConfig {
     public void setServer(ServerConfig server) {
         this.server = server;
     }
-
 
     public Map<String, DatabaseConfig> getDatabases() {
         return databases;

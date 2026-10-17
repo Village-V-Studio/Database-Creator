@@ -19,7 +19,6 @@ public class Manager {
             createDefaultConfig(configFile);
             secureFile(configFile);
         }
-
         try {
             this.currentConfig = tomlMapper.readValue(configFile, AppConfig.class);
             System.out.println("Configuration loaded successfully.");
@@ -59,7 +58,6 @@ public class Manager {
                 "auto-start = false\n" +
                 "auto-backup = false\n" +
                 "backup-interval = 24\n";
-
         try {
             java.nio.file.Files.writeString(configFile.toPath(), defaultToml, java.nio.charset.StandardCharsets.UTF_8);
             System.out.println("Generated default configuration file: " + CONFIG_FILE_NAME);

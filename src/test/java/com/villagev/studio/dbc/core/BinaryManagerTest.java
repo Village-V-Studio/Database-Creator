@@ -6,7 +6,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
 import static org.junit.jupiter.api.Assertions.*;
 
 public class BinaryManagerTest {
@@ -86,4 +85,3 @@ public class BinaryManagerTest {
         assertTrue(BinaryManager.canExecuteInDirectory(resolved));
     }
 }
-

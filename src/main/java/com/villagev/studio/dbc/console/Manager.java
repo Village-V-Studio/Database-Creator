@@ -19,7 +19,6 @@ public class Manager {
     private final DatabaseManager dbManager;
     private final BackupManager backupManager;
     private final java.util.concurrent.ExecutorService manualBackupExecutor;
-
     private String pendingCommand = null;
     private Instant pendingCommandTime = null;
 
@@ -41,11 +40,8 @@ public class Manager {
                     .terminal(terminal)
                     .completer(createCompleter())
                     .build();
-
             com.villagev.studio.dbc.core.LogManager.setLineReader(lineReader);
-
             System.out.println("Type 'help' for a list of commands.");
-
             try {
                 while (true) {
                     String line;
@@ -57,10 +53,8 @@ public class Manager {
                         System.out.println("\nShutting down Database Creator safely...");
                         break;
                     }
-
                     if (line.isEmpty())
                         continue;
-
                     if (!processCommand(line)) {
                         break;
                     }
@@ -86,7 +80,6 @@ public class Manager {
             System.out.println("Shutting down Database Creator safely...");
             return false;
         }
-
         if (line.equalsIgnoreCase("stop")) {
             if (pendingCommand != null && pendingCommand.equals("stop")) {
                 if (Instant.now().minusSeconds(5).isBefore(pendingCommandTime)) {
@@ -105,7 +98,6 @@ public class Manager {
                 return true;
             }
         }
-
         if (line.equalsIgnoreCase("help") || line.equalsIgnoreCase("?")) {
             System.out.println("Commands:");
             System.out.println("  enable [name1,name2]  - Start databases");
@@ -117,24 +109,19 @@ public class Manager {
             System.out.println("  help                  - Show this help menu");
             return true;
         }
-
         String[] args = line.split("\\s+");
         String action = args[0].toLowerCase();
-
         if (pendingCommand != null) {
             if (!action.equals(pendingCommand)) {
                 pendingCommand = null;
                 System.out.println("Confirmation cancelled.");
             }
         }
-
         AppConfig config = configManager.getConfig();
-
         String targets = null;
         if (args.length > 1) {
             targets = String.join(",", java.util.Arrays.copyOfRange(args, 1, args.length));
         }
-
         if (action.equals("backup") && targets == null) {
             if (pendingCommand != null && pendingCommand.equals(action)) {
                 if (Instant.now().minusSeconds(5).isBefore(pendingCommandTime)) {
@@ -156,89 +143,86 @@ public class Manager {
         } else {
             pendingCommand = null;
         }
-
         switch (action) {
-                case "enable":
-                    for (String name : resolveDbNames(targets, config)) {
-                        dbManager.startDatabase(name, config.getDatabases().get(name));
+            case "enable":
+                for (String name : resolveDbNames(targets, config)) {
+                    dbManager.startDatabase(name, config.getDatabases().get(name));
+                }
+                break;
+            case "disable":
+                for (String name : resolveDbNames(targets, config)) {
+                    dbManager.stopDatabase(name);
+                }
+                break;
+            case "backup":
+                if (targets != null) {
+                    java.util.List<String> names = resolveDbNames(targets, config);
+                    manualBackupExecutor.submit(() -> {
+                        for (String name : names) {
+                            backupManager.runBackup(name, config.getDatabases().get(name), config, true);
+                        }
+                    });
+                    System.out.println("Backup process started in background...");
+                }
+                break;
+            case "reload":
+                System.out.println("Reloading configuration...");
+                configManager.loadConfig();
+                AppConfig newConfig = configManager.getConfig();
+                if (targets != null) {
+                    for (String name : resolveDbNames(targets, config, newConfig)) {
+                        if (!config.getDatabases().containsKey(name)) {
+                            System.out.println("Starting new database: " + name + "...");
+                            dbManager.startDatabase(name, newConfig.getDatabases().get(name));
+                        } else if (!newConfig.getDatabases().containsKey(name)) {
+                            System.out.println("Database " + name + " was removed from config. Stopping it.");
+                            dbManager.stopDatabase(name);
+                        } else if (isDbConfigChanged(config.getDatabases().get(name),
+                                newConfig.getDatabases().get(name))) {
+                            System.out.println("Reloading database: " + name + " (config changed)...");
+                            dbManager.stopDatabase(name);
+                            dbManager.startDatabase(name, newConfig.getDatabases().get(name));
+                        } else {
+                            System.out.println("Database " + name + " config unchanged. Skipping.");
+                        }
                     }
-                    break;
-                case "disable":
-                    for (String name : resolveDbNames(targets, config)) {
-                        dbManager.stopDatabase(name);
+                } else {
+                    for (String oldName : config.getDatabases().keySet()) {
+                        if (!newConfig.getDatabases().containsKey(oldName)) {
+                            System.out.println("Database " + oldName + " was removed from config. Stopping it.");
+                            dbManager.stopDatabase(oldName);
+                        }
                     }
-                    break;
-                case "backup":
-                    if (targets != null) {
-                        java.util.List<String> names = resolveDbNames(targets, config);
-                        manualBackupExecutor.submit(() -> {
-                            for (String name : names) {
-                                backupManager.runBackup(name, config.getDatabases().get(name), config, true);
-                            }
-                        });
-                        System.out.println("Backup process started in background...");
-                    }
-                    break;
-                case "reload":
-                    System.out.println("Reloading configuration...");
-                    configManager.loadConfig();
-                    AppConfig newConfig = configManager.getConfig();
-
-                    if (targets != null) {
-                        for (String name : resolveDbNames(targets, config, newConfig)) {
+                    for (Map.Entry<String, DatabaseConfig> entry : newConfig.getDatabases().entrySet()) {
+                        String name = entry.getKey();
+                        DatabaseConfig newDbConfig = entry.getValue();
+                        boolean isRunning = dbManager.isRunning(name);
+                        if (newDbConfig.isAutoStart() || isRunning) {
                             if (!config.getDatabases().containsKey(name)) {
                                 System.out.println("Starting new database: " + name + "...");
-                                dbManager.startDatabase(name, newConfig.getDatabases().get(name));
-                            } else if (!newConfig.getDatabases().containsKey(name)) {
-                                System.out.println("Database " + name + " was removed from config. Stopping it.");
-                                dbManager.stopDatabase(name);
-                            } else if (isDbConfigChanged(config.getDatabases().get(name),
-                                    newConfig.getDatabases().get(name))) {
+                                dbManager.startDatabase(name, newDbConfig);
+                            } else if (isDbConfigChanged(config.getDatabases().get(name), newDbConfig)) {
                                 System.out.println("Reloading database: " + name + " (config changed)...");
                                 dbManager.stopDatabase(name);
-                                dbManager.startDatabase(name, newConfig.getDatabases().get(name));
-                            } else {
-                                System.out.println("Database " + name + " config unchanged. Skipping.");
-                            }
-                        }
-                    } else {
-                        for (String oldName : config.getDatabases().keySet()) {
-                            if (!newConfig.getDatabases().containsKey(oldName)) {
-                                System.out.println("Database " + oldName + " was removed from config. Stopping it.");
-                                dbManager.stopDatabase(oldName);
-                            }
-                        }
-                        for (Map.Entry<String, DatabaseConfig> entry : newConfig.getDatabases().entrySet()) {
-                            String name = entry.getKey();
-                            DatabaseConfig newDbConfig = entry.getValue();
-
-                            boolean isRunning = dbManager.isRunning(name);
-                            if (newDbConfig.isAutoStart() || isRunning) {
-                                if (!config.getDatabases().containsKey(name)) {
-                                    System.out.println("Starting new database: " + name + "...");
-                                    dbManager.startDatabase(name, newDbConfig);
-                                } else if (isDbConfigChanged(config.getDatabases().get(name), newDbConfig)) {
-                                    System.out.println("Reloading database: " + name + " (config changed)...");
-                                    dbManager.stopDatabase(name);
-                                    dbManager.startDatabase(name, newDbConfig);
-                                }
+                                dbManager.startDatabase(name, newDbConfig);
                             }
                         }
                     }
-                    break;
-                case "status":
-                    System.out.println("\n-------------------------------------------------------------");
-                    System.out.printf("%-20s %-10s %-10s %-15s\n", "Name", "Status", "Port", "Auto-Backup");
-                    System.out.println("-------------------------------------------------------------");
-                    for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
-                        String name = entry.getKey();
-                        DatabaseConfig dbConfig = entry.getValue();
-                        String state = dbManager.isRunning(name) ? "[RUNNING]" : "[STOPPED]";
-                        System.out.printf("%-20s %-10s %-10s %-15s\n", name, state, dbConfig.getPort(),
-                                dbConfig.isAutoBackup());
-                    }
-                    System.out.println("-------------------------------------------------------------\n");
-                    break;
+                }
+                break;
+            case "status":
+                System.out.println("\n-------------------------------------------------------------");
+                System.out.printf("%-20s %-10s %-10s %-15s\n", "Name", "Status", "Port", "Auto-Backup");
+                System.out.println("-------------------------------------------------------------");
+                for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
+                    String name = entry.getKey();
+                    DatabaseConfig dbConfig = entry.getValue();
+                    String state = dbManager.isRunning(name) ? "[RUNNING]" : "[STOPPED]";
+                    System.out.printf("%-20s %-10s %-10s %-15s\n", name, state, dbConfig.getPort(),
+                            dbConfig.isAutoBackup());
+                }
+                System.out.println("-------------------------------------------------------------\n");
+                break;
             default:
                 System.out.println("Unknown command. Type 'help'.");
         }
@@ -256,6 +240,8 @@ public class Manager {
         java.util.List<String> validNames = new java.util.ArrayList<>();
         for (String name : input.split(",")) {
             name = name.trim();
+            if (name.isEmpty())
+                continue;
             if (config.getDatabases().containsKey(name)
                     || (newConfig != null && newConfig.getDatabases().containsKey(name))) {
                 validNames.add(name);
@@ -286,7 +272,6 @@ public class Manager {
         return (reader, line, candidates) -> {
             int index = line.wordIndex();
             String word = line.word();
-
             if (index == 0) {
                 String[] actions = { "enable", "disable", "reload", "backup", "status", "stop", "help" };
                 for (String a : actions) {

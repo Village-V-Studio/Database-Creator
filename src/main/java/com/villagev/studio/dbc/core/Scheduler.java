@@ -39,23 +39,21 @@ public class Scheduler {
             AppConfig config = configManager.getConfig();
             if (config == null)
                 return;
-
             LocalDateTime now = LocalDateTime.now();
-
             for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
                 String dbName = entry.getKey();
                 DatabaseConfig dbConfig = entry.getValue();
-
                 if (dbConfig == null || !dbConfig.isAutoBackup())
                     continue;
-
                 LocalDateTime lastBackup = lastBackupTimes.get(dbName);
                 if (lastBackup == null || ChronoUnit.MINUTES.between(lastBackup, now) >= dbConfig.getBackupInterval() * 60L) {
                     if (activeBackups.add(dbName)) {
                         backupExecutor.submit(() -> {
                             try {
-                                backupManager.runBackup(dbName, dbConfig, config, false);
-                                lastBackupTimes.put(dbName, LocalDateTime.now());
+                                boolean success = backupManager.runBackup(dbName, dbConfig, config, false);
+                                if (success) {
+                                    lastBackupTimes.put(dbName, LocalDateTime.now());
+                                }
                             } finally {
                                 activeBackups.remove(dbName);
                             }
