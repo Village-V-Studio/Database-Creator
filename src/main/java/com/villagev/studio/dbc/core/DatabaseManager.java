@@ -1,11 +1,16 @@
 package com.villagev.studio.dbc.core;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -37,13 +42,21 @@ public class DatabaseManager {
     }
 
     private void cleanupZombies() {
+        String exactBinPath = binariesDir.getAbsolutePath().replace("\\", "/").toLowerCase();
+        String exactDataPath = databasesDir.getAbsolutePath().replace("\\", "/").toLowerCase();
         ProcessHandle.allProcesses().forEach(p -> {
             p.info().command().ifPresent(cmd -> {
-                String lowerCmd = cmd.toLowerCase();
-                if (cmd.contains(binariesDir.getName()) && (lowerCmd.endsWith("mysqld")
-                        || lowerCmd.endsWith("mysqld.exe")
-                        || lowerCmd.endsWith("mariadbd")
-                        || lowerCmd.endsWith("mariadbd.exe"))) {
+                String normalizedCmd = cmd.replace("\\", "/").toLowerCase();
+                boolean isDbBinary = normalizedCmd.endsWith("/mysqld")
+                        || normalizedCmd.endsWith("/mysqld.exe")
+                        || normalizedCmd.endsWith("/mariadbd")
+                        || normalizedCmd.endsWith("/mariadbd.exe");
+                boolean matchesOurPath = normalizedCmd.contains(exactBinPath);
+                if (!matchesOurPath && isDbBinary) {
+                    String cmdLine = p.info().commandLine().orElse("").replace("\\", "/").toLowerCase();
+                    matchesOurPath = cmdLine.contains(exactDataPath) || cmdLine.contains(exactBinPath);
+                }
+                if (isDbBinary && matchesOurPath) {
                     System.out.println("Cleaning up orphaned database process from previous run: " + p.pid());
                     p.destroyForcibly();
                 }
@@ -70,7 +83,6 @@ public class DatabaseManager {
                     p.destroyForcibly();
                     return false;
                 }
-                // mysqladmin ping returns 0 if alive (even if access denied in some configs, or we check socket greeting)
                 if (p.exitValue() == 0) {
                     return true;
                 }
@@ -94,16 +106,22 @@ public class DatabaseManager {
                 String name = entry.getKey();
                 DatabaseConfig config = entry.getValue();
                 if (!isDatabaseAlive(config)) {
-                    System.err.println("\n[WATCHDOG] WARNING: Database '" + name + "' on port " + config.getPort()
-                            + " has crashed or hung!");
-                    System.err.println("[WATCHDOG] Attempting to restart database '" + name + "'...");
-                    stopDatabase(name);
-                    boolean success = startDatabase(name, config);
-                    if (success) {
-                        System.out.println("[WATCHDOG] SUCCESS: Database '" + name + "' was successfully recovered!");
-                    } else {
-                        System.err.println("[WATCHDOG] ERROR: FAILED to recover database '" + name
-                                + "'. It will remain disabled.");
+                    synchronized (this) {
+                        if (!activeConfigs.containsKey(name)) {
+                            continue;
+                        }
+                        System.err.println("\n[WATCHDOG] WARNING: Database '" + name + "' on port " + config.getPort()
+                                + " has crashed or hung!");
+                        System.err.println("[WATCHDOG] Attempting to restart database '" + name + "'...");
+                        stopDatabase(name);
+                        boolean success = startDatabase(name, config);
+                        if (success) {
+                            System.out
+                                    .println("[WATCHDOG] SUCCESS: Database '" + name + "' was successfully recovered!");
+                        } else {
+                            System.err.println("[WATCHDOG] ERROR: FAILED to recover database '" + name
+                                    + "'. It will remain disabled.");
+                        }
                     }
                 }
             }
@@ -116,6 +134,64 @@ public class DatabaseManager {
 
     public File getBinariesDir() {
         return binariesDir.getAbsoluteFile();
+    }
+
+    private void executeSqlSecurely(DB db, int port, String sql, String adminUser, char[] password) throws Exception {
+        if (password == null || password.length == 0) {
+            db.run(sql, adminUser, null, null);
+            return;
+        }
+        String osExt = BinaryManager.isWindows() ? ".exe" : "";
+        File mysqlExe = new File(new File(binariesDir, "bin"), "mysql" + osExt);
+        if (!mysqlExe.exists()) {
+            mysqlExe = new File(new File(binariesDir, "bin"), "mariadb" + osExt);
+        }
+        if (!mysqlExe.exists()) {
+            db.run(sql, adminUser, new String(password), null);
+            return;
+        }
+        File myCnf = File.createTempFile("dbc_sql", ".cnf");
+        myCnf.setReadable(false, false);
+        myCnf.setReadable(true, true);
+        myCnf.deleteOnExit();
+        try {
+            try (FileOutputStream fos = new FileOutputStream(myCnf)) {
+                fos.write("[client]\npassword=\"".getBytes(StandardCharsets.UTF_8));
+                String escapedPw = new String(password)
+                        .replace("\\", "\\\\")
+                        .replace("\"", "\\\"");
+                byte[] pwBytes = escapedPw.getBytes(StandardCharsets.UTF_8);
+                fos.write(pwBytes);
+                fos.write("\"\n".getBytes(StandardCharsets.UTF_8));
+                Arrays.fill(pwBytes, (byte) 0);
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add(mysqlExe.getAbsolutePath());
+            cmd.add("--defaults-file=" + myCnf.getAbsolutePath());
+            cmd.add("-h");
+            cmd.add("127.0.0.1");
+            cmd.add("-P");
+            cmd.add(String.valueOf(port));
+            cmd.add("-u");
+            cmd.add(adminUser);
+            cmd.add("-e");
+            cmd.add(sql);
+
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            Process p = pb.start();
+            boolean finished = p.waitFor(15, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                throw new RuntimeException("SQL execution timed out");
+            }
+            if (p.exitValue() != 0) {
+                throw new RuntimeException("SQL client exited with code " + p.exitValue());
+            }
+        } finally {
+            myCnf.delete();
+        }
     }
 
     public synchronized boolean startDatabase(String name, DatabaseConfig config) {
@@ -134,9 +210,18 @@ public class DatabaseManager {
                 BinaryManager.ensureBinaries(binariesDir);
             }
             BinaryManager.ensureExecutablePermissions(binariesDir);
+
+            String bindIp = config.getIp() != null && !config.getIp().isEmpty() ? config.getIp() : "127.0.0.1";
+            if (!bindIp.matches("^[a-zA-Z0-9.-]+$") && !bindIp.equals("%")) {
+                throw new IllegalArgumentException("Invalid IP address or hostname in config.");
+            }
+
             DBConfigurationBuilder configBuilder = DBConfigurationBuilder.newBuilder();
             configBuilder.setPort(config.getPort());
             configBuilder.addArg("--max-connect-errors=1000000");
+            if (!bindIp.equals("%")) {
+                configBuilder.addArg("--bind-address=" + bindIp);
+            }
             File dataDir = new File(databasesDir, name);
             configBuilder.setDataDir(dataDir);
             configBuilder.setBaseDir(binariesDir);
@@ -147,65 +232,92 @@ public class DatabaseManager {
             DB db = DB.newEmbeddedDB(configBuilder.build());
             db.start();
 
-            if (!config.getUsername().equals("root") || config.getPassword().length > 0) {
-                if (!config.getUsername().matches("^[a-zA-Z0-9_]+$")) {
-                    throw new IllegalArgumentException(
-                            "Username must only contain alphanumeric characters and underscores.");
-                }
-                String safeUser = config.getUsername();
-                String safePass = new String(config.getPassword()).replace("\\", "\\\\").replace("'", "''");
-                String bindIp = config.getIp() != null && !config.getIp().isEmpty() ? config.getIp() : "127.0.0.1";
-                if (!bindIp.matches("^[a-zA-Z0-9.-]+$") && !bindIp.equals("%")) {
-                    throw new IllegalArgumentException("Invalid IP address or hostname in config.");
-                }
-                String sql = "CREATE DATABASE IF NOT EXISTS `" + name + "`; " +
-                        "CREATE USER IF NOT EXISTS '" + safeUser + "'@'" + bindIp + "' IDENTIFIED BY '" + safePass
-                        + "'; " +
-                        "GRANT ALL PRIVILEGES ON `" + name + "`.* TO '" + safeUser + "'@'" + bindIp + "'; " +
-                        "ALTER USER IF EXISTS '" + safeUser + "'@'" + bindIp + "' IDENTIFIED BY '" + safePass + "'; " +
-                        "CREATE USER IF NOT EXISTS '" + safeUser + "'@'127.0.0.1' IDENTIFIED BY '" + safePass + "'; " +
-                        "GRANT ALL PRIVILEGES ON `" + name + "`.* TO '" + safeUser + "'@'127.0.0.1'; " +
-                        "ALTER USER IF EXISTS '" + safeUser + "'@'127.0.0.1' IDENTIFIED BY '" + safePass + "'; " +
-                        "CREATE USER IF NOT EXISTS '" + safeUser + "'@'localhost' IDENTIFIED BY '" + safePass + "'; " +
-                        "GRANT ALL PRIVILEGES ON `" + name + "`.* TO '" + safeUser + "'@'localhost'; " +
-                        "ALTER USER IF EXISTS '" + safeUser + "'@'localhost' IDENTIFIED BY '" + safePass + "'; " +
-                        "GRANT RELOAD, LOCK TABLES, PROCESS, SUPER, BINLOG MONITOR ON *.* TO '" + safeUser + "'@'127.0.0.1'; " +
-                        "GRANT RELOAD, LOCK TABLES, PROCESS, SUPER, BINLOG MONITOR ON *.* TO '" + safeUser + "'@'localhost'; " +
-                        "FLUSH PRIVILEGES;";
-                try {
-                    String configuredPassword = (config.getPassword() != null && config.getPassword().length > 0)
-                            ? new String(config.getPassword())
-                            : null;
-                    String sysUser = System.getProperty("user.name", "root");
-                    String[] adminCandidates = BinaryManager.isWindows()
-                            ? new String[] { "root", safeUser }
-                            : new String[] { sysUser, "root", safeUser };
-                    String[] passCandidates = (configuredPassword != null)
-                            ? new String[] { null, configuredPassword }
-                            : new String[] { null };
+            if (!config.getUsername().matches("^[a-zA-Z0-9_]+$")) {
+                throw new IllegalArgumentException(
+                        "Username must only contain alphanumeric characters and underscores.");
+            }
+            String safeUser = config.getUsername();
+            String safePass = new String(config.getPassword()).replace("\\", "\\\\").replace("'", "''");
+            String grantHost = bindIp.equals("0.0.0.0") ? "%" : bindIp;
 
-                    boolean privilegesUpdated = false;
-                    Exception lastException = null;
-                    outer:
-                    for (String adminUser : adminCandidates) {
-                        for (String pass : passCandidates) {
-                            try {
-                                db.run(sql, adminUser, pass, null);
-                                privilegesUpdated = true;
-                                break outer;
-                            } catch (Exception ex) {
-                                lastException = ex;
-                            }
-                        }
-                    }
-                    if (!privilegesUpdated && lastException != null) {
-                        throw lastException;
-                    }
-                } catch (Exception e) {
-                    System.err.println(
-                            "Warning: Failed to update user privileges. If you changed the password in config, you might need to update it manually in the database.");
+            StringBuilder sqlBuilder = new StringBuilder();
+            sqlBuilder.append("CREATE DATABASE IF NOT EXISTS `").append(name).append("`; ");
+            sqlBuilder.append("DELETE FROM mysql.user WHERE User=''; ");
+
+            if (!safeUser.equals("root") || config.getPassword().length > 0) {
+                sqlBuilder.append("CREATE USER IF NOT EXISTS '").append(safeUser).append("'@'").append(grantHost)
+                        .append("' IDENTIFIED BY '").append(safePass).append("'; ");
+                sqlBuilder.append("GRANT ALL PRIVILEGES ON `").append(name).append("`.* TO '").append(safeUser)
+                        .append("'@'").append(grantHost).append("'; ");
+                sqlBuilder.append("ALTER USER IF EXISTS '").append(safeUser).append("'@'").append(grantHost)
+                        .append("' IDENTIFIED BY '").append(safePass).append("'; ");
+
+                sqlBuilder.append("CREATE USER IF NOT EXISTS '").append(safeUser)
+                        .append("'@'127.0.0.1' IDENTIFIED BY '")
+                        .append(safePass).append("'; ");
+                sqlBuilder.append("GRANT ALL PRIVILEGES ON `").append(name).append("`.* TO '").append(safeUser)
+                        .append("'@'127.0.0.1'; ");
+                sqlBuilder.append("ALTER USER IF EXISTS '").append(safeUser).append("'@'127.0.0.1' IDENTIFIED BY '")
+                        .append(safePass).append("'; ");
+
+                sqlBuilder.append("CREATE USER IF NOT EXISTS '").append(safeUser)
+                        .append("'@'localhost' IDENTIFIED BY '")
+                        .append(safePass).append("'; ");
+                sqlBuilder.append("GRANT ALL PRIVILEGES ON `").append(name).append("`.* TO '").append(safeUser)
+                        .append("'@'localhost'; ");
+                sqlBuilder.append("ALTER USER IF EXISTS '").append(safeUser).append("'@'localhost' IDENTIFIED BY '")
+                        .append(safePass).append("'; ");
+
+                sqlBuilder.append("GRANT RELOAD, LOCK TABLES, PROCESS, SUPER, BINLOG MONITOR ON *.* TO '")
+                        .append(safeUser).append("'@'127.0.0.1'; ");
+                sqlBuilder.append("GRANT RELOAD, LOCK TABLES, PROCESS, SUPER, BINLOG MONITOR ON *.* TO '")
+                        .append(safeUser).append("'@'localhost'; ");
+
+                if (config.getPassword().length > 0) {
+                    sqlBuilder.append("ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '").append(safePass)
+                            .append("'; ");
+                    sqlBuilder.append("ALTER USER IF EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '").append(safePass)
+                            .append("'; ");
+                    sqlBuilder.append("ALTER USER IF EXISTS 'root'@'::1' IDENTIFIED BY '").append(safePass)
+                            .append("'; ");
                 }
             }
+            sqlBuilder.append("FLUSH PRIVILEGES;");
+            String sql = sqlBuilder.toString();
+
+            try {
+                char[] configuredPassword = (config.getPassword() != null && config.getPassword().length > 0)
+                        ? config.getPassword()
+                        : null;
+                String sysUser = System.getProperty("user.name", "root");
+                String[] adminCandidates = BinaryManager.isWindows()
+                        ? new String[] { "root", safeUser }
+                        : new String[] { sysUser, "root", safeUser };
+                char[][] passCandidates = (configuredPassword != null)
+                        ? new char[][] { null, configuredPassword }
+                        : new char[][] { null };
+
+                boolean privilegesUpdated = false;
+                Exception lastException = null;
+                outer: for (String adminUser : adminCandidates) {
+                    for (char[] pass : passCandidates) {
+                        try {
+                            executeSqlSecurely(db, config.getPort(), sql, adminUser, pass);
+                            privilegesUpdated = true;
+                            break outer;
+                        } catch (Exception ex) {
+                            lastException = ex;
+                        }
+                    }
+                }
+                if (!privilegesUpdated && lastException != null) {
+                    throw lastException;
+                }
+            } catch (Exception e) {
+                System.err.println(
+                        "Warning: Failed to update user privileges. If you changed the password in config, you might need to update it manually in the database.");
+            }
+
             activeDatabases.put(name, db);
             activeConfigs.put(name, config);
             System.out.println("Database " + name + " successfully started!");
@@ -235,15 +347,17 @@ public class DatabaseManager {
                         myCnf.setReadable(false, false);
                         myCnf.setReadable(true, true);
                         myCnf.deleteOnExit();
-                        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(myCnf)) {
-                            fos.write("[client]\npassword=\"".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                            String escapedPw = new String(config.getPassword())
-                                    .replace("\\", "\\\\")
-                                    .replace("\"", "\\\"");
-                            byte[] pwBytes = escapedPw.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                            fos.write(pwBytes);
-                            fos.write("\"\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                            java.util.Arrays.fill(pwBytes, (byte) 0);
+                        try {
+                            try (FileOutputStream fos = new FileOutputStream(myCnf)) {
+                                fos.write("[client]\npassword=\"".getBytes(StandardCharsets.UTF_8));
+                                String escapedPw = new String(config.getPassword())
+                                        .replace("\\", "\\\\")
+                                        .replace("\"", "\\\"");
+                                byte[] pwBytes = escapedPw.getBytes(StandardCharsets.UTF_8);
+                                fos.write(pwBytes);
+                                fos.write("\"\n".getBytes(StandardCharsets.UTF_8));
+                                Arrays.fill(pwBytes, (byte) 0);
+                            }
 
                             ProcessBuilder pb = new ProcessBuilder(
                                     mysqladmin.getAbsolutePath(),

@@ -1,5 +1,6 @@
 package com.villagev.studio.dbc;
 
+import java.nio.charset.StandardCharsets;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -31,10 +32,6 @@ public class Main {
         configManager.loadConfig();
         com.villagev.studio.dbc.config.AppConfig config = configManager.getConfig();
 
-        com.villagev.studio.dbc.core.LogManager.init(config.isLogs());
-        System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", config.getLogLevel().toLowerCase());
-        System.setProperty("org.slf4j.simpleLogger.log.ch.vorburger.exec.ManagedProcess", "off");
-
         try {
             java.time.ZoneId zoneId = java.time.ZoneId.of(config.getTimeZone());
             TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
@@ -43,6 +40,10 @@ public class Main {
             System.err.println("Please specify a valid IANA time zone (e.g. 'Europe/Kyiv' or 'UTC').");
             System.exit(1);
         }
+
+        com.villagev.studio.dbc.core.LogManager.init(config.isLogs());
+        System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", config.getLogLevel().toLowerCase());
+        System.setProperty("org.slf4j.simpleLogger.log.ch.vorburger.exec.ManagedProcess", "off");
 
         System.out.println("Current timezone set to: " + TimeZone.getDefault().getID());
         System.out.println("Log level set to: " + config.getLogLevel().toUpperCase());
@@ -106,7 +107,7 @@ public class Main {
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
             boolean finished = process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-            if (finished) {
+            if (finished && process.exitValue() == 0) {
                 System.out.println("Rclone detected! Cloud backups are available.");
             } else {
                 process.destroyForcibly();
@@ -120,6 +121,27 @@ public class Main {
     }
 
     public static String getVersion() {
+        for (String path : new String[] { "VERSION", "../VERSION", "../../VERSION" }) {
+            java.io.File vf = new java.io.File(path);
+            if (vf.isFile()) {
+                try {
+                    String v = java.nio.file.Files.readString(vf.toPath(), StandardCharsets.UTF_8).trim();
+                    if (!v.isEmpty()) {
+                        return v;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        try (java.io.InputStream is = Main.class.getResourceAsStream("/VERSION")) {
+            if (is != null) {
+                String v = new String(is.readAllBytes(), StandardCharsets.UTF_8).trim();
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            }
+        } catch (Exception ignored) {
+        }
         try (java.io.InputStream is = Main.class.getResourceAsStream("/version.properties")) {
             if (is != null) {
                 java.util.Properties props = new java.util.Properties();
@@ -135,6 +157,6 @@ public class Main {
         if (pkgVer != null && !pkgVer.isBlank()) {
             return pkgVer;
         }
-        return "1.0";
+        return "1.1.7";
     }
 }

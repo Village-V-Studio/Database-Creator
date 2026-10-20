@@ -57,7 +57,8 @@ public class BinaryManager {
         System.out.println("\n[BinaryManager] NOTICE: Directory '" + preferredDir.getAbsolutePath()
                 + "' does not permit binary execution (filesystem is mounted with noexec or NTFS permissions).");
         System.out.println("[BinaryManager] Relocating MariaDB engine binaries to: " + fallbackDir.getAbsolutePath());
-        System.out.println("[BinaryManager] Database tables will still be safely stored in the project's 'databases/' folder.\n");
+        System.out.println(
+                "[BinaryManager] Database tables will still be safely stored in the project's 'databases/' folder.\n");
         fallbackDir.mkdirs();
         return fallbackDir;
     }
@@ -158,7 +159,8 @@ public class BinaryManager {
             }
             if (isCustomBinariesNeeded()) {
                 boolean hasMysqlSubdir = new File(shareDir, "mysql/fill_help_tables.sql").exists();
-                boolean hasSbinDaemon = new File(binariesDir, "sbin/mariadbd").exists() || new File(binariesDir, "sbin/mysqld").exists();
+                boolean hasSbinDaemon = new File(binariesDir, "sbin/mariadbd").exists()
+                        || new File(binariesDir, "sbin/mysqld").exists();
                 if (!hasMysqlSubdir || !hasSbinDaemon) {
                     return false;
                 }
@@ -213,7 +215,8 @@ public class BinaryManager {
         System.err.println("\n[BinaryManager] MariaDB engine was not found on this Linux ARM64 system.");
         System.err.println("[BinaryManager] To run Database Creator on Linux ARM64, please install MariaDB:");
         System.err.println("       sudo apt update && sudo apt install -y mariadb-server mariadb-client");
-        System.err.println("[BinaryManager] Once installed, restart DBC. It will automatically detect and link the engine!\n");
+        System.err.println(
+                "[BinaryManager] Once installed, restart DBC. It will automatically detect and link the engine!\n");
         return false;
     }
 
@@ -263,11 +266,11 @@ public class BinaryManager {
 
     public static boolean linkSystemMariaDB(File binariesDir) {
         String[] serverLocations = {
-            "/usr/bin/mariadbd", "/usr/sbin/mariadbd",
-            "/usr/libexec/mariadbd", "/usr/libexec/mysqld",
-            "/usr/bin/mysqld", "/usr/sbin/mysqld",
-            "/usr/local/bin/mariadbd", "/usr/local/sbin/mariadbd",
-            "/usr/local/bin/mysqld", "/usr/local/sbin/mysqld"
+                "/usr/bin/mariadbd", "/usr/sbin/mariadbd",
+                "/usr/libexec/mariadbd", "/usr/libexec/mysqld",
+                "/usr/bin/mysqld", "/usr/sbin/mysqld",
+                "/usr/local/bin/mariadbd", "/usr/local/sbin/mariadbd",
+                "/usr/local/bin/mysqld", "/usr/local/sbin/mysqld"
         };
         File serverExe = null;
         for (String loc : serverLocations) {
@@ -310,7 +313,8 @@ public class BinaryManager {
         safeLinkOrCopy(serverExe, new File(libexecDir, "mariadbd"));
         safeLinkOrCopy(serverExe, new File(libexecDir, "mysqld"));
 
-        File printDefaults = findExecutable("my_print_defaults", "/usr/bin/my_print_defaults", "/usr/sbin/my_print_defaults", "/usr/libexec/my_print_defaults");
+        File printDefaults = findExecutable("my_print_defaults", "/usr/bin/my_print_defaults",
+                "/usr/sbin/my_print_defaults", "/usr/libexec/my_print_defaults");
         if (printDefaults != null) {
             safeLinkOrCopy(printDefaults, new File(binDir, "my_print_defaults"));
             safeLinkOrCopy(printDefaults, new File(sbinDir, "my_print_defaults"));
@@ -333,7 +337,8 @@ public class BinaryManager {
             safeLinkOrCopy(client, new File(binDir, "mariadb"));
             safeLinkOrCopy(client, new File(binDir, "mysql"));
         }
-        File installDb = findExecutable("mariadb-install-db", "/usr/bin/mariadb-install-db", "/usr/bin/mysql_install_db", "/usr/scripts/mariadb-install-db");
+        File installDb = findExecutable("mariadb-install-db", "/usr/bin/mariadb-install-db",
+                "/usr/bin/mysql_install_db", "/usr/scripts/mariadb-install-db");
         if (installDb != null) {
             safeLinkOrCopy(installDb, new File(scriptsDir, "mariadb-install-db"));
             safeLinkOrCopy(installDb, new File(scriptsDir, "mysql_install_db"));
@@ -342,13 +347,15 @@ public class BinaryManager {
             safeLinkOrCopy(installDb, new File(sbinDir, "mariadb-install-db"));
             safeLinkOrCopy(installDb, new File(sbinDir, "mysql_install_db"));
         }
-        File resolveip = findExecutable("resolveip", "/usr/bin/resolveip", "/usr/sbin/resolveip", "/usr/libexec/resolveip");
+        File resolveip = findExecutable("resolveip", "/usr/bin/resolveip", "/usr/sbin/resolveip",
+                "/usr/libexec/resolveip");
         if (resolveip != null) {
             safeLinkOrCopy(resolveip, new File(binDir, "resolveip"));
             safeLinkOrCopy(resolveip, new File(sbinDir, "resolveip"));
         }
         File helpTablesSource = null;
-        for (String scPath : new String[]{ "/usr/share/mysql", "/usr/share/mariadb", "/usr/local/share/mysql", "/usr/local/share/mariadb" }) {
+        for (String scPath : new String[] { "/usr/share/mysql", "/usr/share/mariadb", "/usr/local/share/mysql",
+                "/usr/local/share/mariadb" }) {
             File candidate = new File(scPath);
             if (candidate.exists() && candidate.isDirectory()) {
                 if (new File(candidate, "fill_help_tables.sql").exists()) {
@@ -376,15 +383,15 @@ public class BinaryManager {
         }
         libDir.mkdirs();
         String[] pluginCandidates = {
-            "/usr/lib/mysql/plugin",
-            "/usr/lib/mariadb/plugin",
-            "/usr/lib/aarch64-linux-gnu/mariadb19/plugin",
-            "/usr/lib/aarch64-linux-gnu/mariadb20/plugin",
-            "/usr/lib/aarch64-linux-gnu/mysql/plugin",
-            "/usr/lib/x86_64-linux-gnu/mariadb19/plugin",
-            "/usr/lib/x86_64-linux-gnu/mysql/plugin",
-            "/usr/lib64/mysql/plugin",
-            "/usr/lib64/mariadb/plugin"
+                "/usr/lib/mysql/plugin",
+                "/usr/lib/mariadb/plugin",
+                "/usr/lib/aarch64-linux-gnu/mariadb19/plugin",
+                "/usr/lib/aarch64-linux-gnu/mariadb20/plugin",
+                "/usr/lib/aarch64-linux-gnu/mysql/plugin",
+                "/usr/lib/x86_64-linux-gnu/mariadb19/plugin",
+                "/usr/lib/x86_64-linux-gnu/mysql/plugin",
+                "/usr/lib64/mysql/plugin",
+                "/usr/lib64/mariadb/plugin"
         };
         for (String pc : pluginCandidates) {
             File pcf = new File(pc);
@@ -421,7 +428,8 @@ public class BinaryManager {
             System.out.println("[BinaryManager] Running apt-get to install mariadb-server and mariadb-client...");
             Process update = new ProcessBuilder("apt-get", "update", "-qq").inheritIO().start();
             update.waitFor(2, TimeUnit.MINUTES);
-            Process install = new ProcessBuilder("apt-get", "install", "-y", "-qq", "mariadb-server", "mariadb-client").inheritIO().start();
+            Process install = new ProcessBuilder("apt-get", "install", "-y", "-qq", "mariadb-server", "mariadb-client")
+                    .inheritIO().start();
             install.waitFor(5, TimeUnit.MINUTES);
             try {
                 new ProcessBuilder("systemctl", "stop", "mariadb").start().waitFor();
@@ -438,7 +446,7 @@ public class BinaryManager {
         if (binariesDir == null || !binariesDir.exists()) {
             return;
         }
-        if (binariesDir.getName().equals("databases") || binariesDir.getAbsolutePath().contains("databases")) {
+        if (binariesDir.getName().equalsIgnoreCase("databases")) {
             System.err.println("[BinaryManager] CRITICAL SAFETY: Refusing to delete databases directory!");
             return;
         }
@@ -486,7 +494,8 @@ public class BinaryManager {
             target.setExecutable(true, false);
             target.setReadable(true, false);
         } catch (Exception e) {
-            System.err.println("[BinaryManager] Warning: failed to link/copy " + source + " to " + target + ": " + e.getMessage());
+            System.err.println(
+                    "[BinaryManager] Warning: failed to link/copy " + source + " to " + target + ": " + e.getMessage());
         }
     }
 

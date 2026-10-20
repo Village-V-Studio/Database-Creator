@@ -60,7 +60,6 @@ public class Manager {
                     }
                 }
             } finally {
-                dbManager.stopAll();
                 manualBackupExecutor.shutdown();
                 try {
                     if (!manualBackupExecutor.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)) {

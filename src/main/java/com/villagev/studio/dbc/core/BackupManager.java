@@ -139,8 +139,10 @@ public class BackupManager {
     private void rotateLocalBackups(String dbName, int maxBackups) {
         if (maxBackups <= 0)
             return;
+        java.util.regex.Pattern backupPattern = java.util.regex.Pattern.compile(
+                "^" + java.util.regex.Pattern.quote(dbName) + "_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.zip$");
         File[] allBackups = backupsDir
-                .listFiles((dir, filename) -> filename.startsWith(dbName + "_") && filename.endsWith(".zip"));
+                .listFiles((dir, filename) -> backupPattern.matcher(filename).matches());
         if (allBackups == null || allBackups.length <= maxBackups)
             return;
         java.util.Arrays.sort(allBackups, java.util.Comparator.comparingLong(File::lastModified));
