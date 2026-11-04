@@ -2,30 +2,30 @@
 
 ## Supported Versions
 
-Currently, the following versions of DBC (Database-Creator) are supported with security updates:
+DBC (Database Creator) security updates are actively provided for the following versions:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | ✅                 |
-| 1.0.x   | ❌                 |
-| < 1.0   | ❌                 |
+| 1.2     | :white_check_mark: |
+| 1.1.x   | :x:                |
+| 1.0.x   | :x:                |
+| < 1.0   | :x:                |
+
+---
 
 ## Reporting a Vulnerability
+If you identify a security vulnerability (such as credential exposure, command injection, privilege bypass, or unauthorized file manipulation), please report it responsibly.
 
-Security is a top priority for this project. To ensure the safety of all DBC users, please follow these guidelines when reporting issues:
-
-### 🐛 Normal Bugs (Public Issues)
-If you find a standard bug (e.g., "a command doesn't work", "the program crashes", "a typo in the logs"), please **open a public Issue** in this repository.
+### 🐛 Standard Bugs (Public Issues)
+For non-security bugs (UI glitches, crashes on startup, formatting issues, command parsing errors), please **open a public GitHub Issue** in this repository.
 
 ### 🛡️ Security Vulnerabilities (Private Report)
-If you discover a vulnerability that could be exploited by an attacker (e.g., "a way to bypass authentication", "access to unauthorized databases", "arbitrary file read/write"), please do **NOT** create a public GitHub issue. 
+Please do **NOT** report security vulnerabilities via public GitHub issues, discussions, or pull requests.
 
-Instead, please report it privately so we have time to fix it before it becomes public knowledge and puts other servers at risk.
-
-### How to report:
-1. Go to the **Security** tab of this repository on GitHub.
-2. Select **Advisories** from the left sidebar.
-3. Click on the **Report a vulnerability** button.
-4. Provide a detailed description of the issue, including steps to reproduce it and any potential impact.
+#### How to report:
+1. Navigate to the **Security** tab of this repository on GitHub.
+2. Under "Reporting", click **Advisories**.
+3. Click the **Report a vulnerability** button.
+4. Include detailed steps to reproduce, impact assessment, and affected components.
 
 We will review all reports and make every effort to acknowledge and resolve vulnerabilities as quickly as possible.

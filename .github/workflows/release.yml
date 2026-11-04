@@ -11,28 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    
+
     steps:
-      - name: Checkout Code
+      - name: Checkout Repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Java 25
-        uses: actions/setup-java@v6
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: maven
-
-      - name: Extract Version from POM
-        id: pom-version
+      - name: Read Project Version
+        id: project_version
         run: |
-          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Build with Maven
-        run: mvn clean package -DskipTests
+          VER=$(cat VERSION | tr -d '[:space:]')
+          echo "version=$VER" >> $GITHUB_OUTPUT
 
       - name: Determine Tag Name
         id: tag
@@ -40,31 +30,68 @@ jobs:
           if [ "${{ github.ref_type }}" == "tag" ]; then
             echo "tag_name=${{ github.ref_name }}" >> $GITHUB_OUTPUT
           else
-            echo "tag_name=v${{ steps.pom-version.outputs.version }}" >> $GITHUB_OUTPUT
+            echo "tag_name=v${{ steps.project_version.outputs.version }}" >> $GITHUB_OUTPUT
           fi
 
       - name: Get Previous Tag
         id: previoustag
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 "${{ steps.tag.outputs.tag_name }}^" 2>/dev/null || echo "")
+          if git rev-parse "${{ steps.tag.outputs.tag_name }}" >/dev/null 2>&1; then
+            PREV_TAG=$(git describe --tags --abbrev=0 "${{ steps.tag.outputs.tag_name }}^" 2>/dev/null || echo "")
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "")
+          fi
           echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
 
       - name: Generate Release Notes
         id: release_notes
         run: |
           echo "notes<<EOF" >> $GITHUB_OUTPUT
-          echo "**DBC Release ${{ steps.tag.outputs.tag_name }}**" >> $GITHUB_OUTPUT
+          echo "## DBC Release ${{ steps.tag.outputs.tag_name }}" >> $GITHUB_OUTPUT
+          echo "" >> $GITHUB_OUTPUT
+          echo "### Included Distributions:" >> $GITHUB_OUTPUT
+          echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries)" >> $GITHUB_OUTPUT
+          echo "- \`DBC.pyz\` — **Python Edition** (Python 3.11+, universal cross-platform ZipApp)" >> $GITHUB_OUTPUT
           if [ ! -z "${{ steps.previoustag.outputs.prev_tag }}" ]; then
             echo "" >> $GITHUB_OUTPUT
             echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${{ steps.previoustag.outputs.prev_tag }}...${{ steps.tag.outputs.tag_name }}" >> $GITHUB_OUTPUT
           fi
           echo "EOF" >> $GITHUB_OUTPUT
 
-      - name: Create Release
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+          cache-dependency-path: java/pom.xml
+
+      - name: Build Java (DBC.jar)
+        run: |
+          cd java
+          mvn clean package -Drevision="${{ steps.project_version.outputs.version }}"
+          cp target/DBC.jar ../DBC.jar
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Build Python (DBC.pyz)
+        run: |
+          cd python
+          python -m pip install --upgrade pip
+          python -m unittest discover -s tests -v
+          python build_pyz.py
+          cp DBC.pyz ../DBC.pyz
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           name: Release ${{ steps.tag.outputs.tag_name }}
           body: ${{ steps.release_notes.outputs.notes }}
-          files: target/DBC.jar
+          files: |
+            DBC.jar
+            DBC.pyz
           generate_release_notes: true

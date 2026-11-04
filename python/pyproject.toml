@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbc-database-creator"
+dynamic = ["version"]
+description = "Cross-platform isolated MariaDB/MySQL Database Manager"
+readme = "../README.md"
+license = { file = "../LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "pyzipper==0.4.0",
+    "prompt_toolkit==3.0.53",
+]
+
+[project.scripts]
+dbc = "dbc.main:main"
+
+[tool.setuptools.dynamic]
+version = { file = "../VERSION" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dbc*"]

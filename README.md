@@ -1,27 +1,39 @@
 # DBC - Database Creator
 
-**DBC** (Database Creator) is a powerful yet incredibly easy-to-use MySQL (MariaDB) database manager designed specifically for developers, system administrators, and microservice networks.
+**DBC** (Database Creator) is a lightweight, cross-platform MySQL (MariaDB) database manager designed for developers, system administrators, and microservice architectures.
+
+DBC runs isolated databases without requiring a central MySQL daemon installation and is available in two synchronized distributions:
+- **☕ Java Edition (`DBC.jar`)**: Bundled with embedded MariaDB engine binaries. Requires **Java 17+**.
+- **🐍 Python Edition (`DBC.pyz`)**: Universal single-file cross-platform ZipApp. Requires **Python 3.11+**.
+
+---
 
 ## 🌟 Why DBC?
 
-Setting up isolated databases for multiple applications or microservices typically requires installing a heavy MySQL server on Linux, creating users via SQL queries, and writing complex bash scripts for backups.
+Setting up isolated databases for multiple applications or microservices typically requires installing a heavy MySQL server, managing system services, creating users manually, and writing bash scripts for backups.
 
 **DBC solves all of this:**
-- **Zero Setup:** You don't need to install MySQL on your server! DBC includes an embedded MariaDB engine. The application is **fully cross-platform** and works out of the box on **Windows, Linux, and macOS**.
-- **Java 17+ Required:** Compatible with modern enterprise environments (runs perfectly on Java 17, 25, and newer).
-- **High Isolation:** Each database runs as a **separate, isolated process** on its own port. If one database hangs, the databases for other applications will continue to run perfectly.
-- **Flexible Encrypted Backups:** Built-in support for multiple backup providers (`local`, `google-drive`, `server`) with AES-256 encryption (via Zip4j). Configure scheduled auto-backups or trigger them manually. Google Drive backups automatically sync to the cloud via `rclone` integration. *(Note: For Google Drive backups, the `rclone` utility must be installed on your system).*
-- **Single TOML Config:** Everything is managed through one clean and intuitive `config.toml` file.
+- **Zero Complex Setup:** Run isolated databases out of the box on **Windows, Linux (x86_64 & ARM64), and macOS**.
+- **Process Isolation:** Each database runs as an independent, isolated process on its own port. If one instance encounters issues, other databases remain unaffected.
+- **Self-Healing Watchdog:** An internal watchdog monitors database responsiveness every 30 seconds and automatically recovers failed processes.
+- **Encrypted Multi-Cloud Backups:** Automated and manual logical backups with **AES-256 ZIP encryption**. Supports local retention, Google Drive (via `rclone`), and remote servers via SFTP.
+- **Single TOML Config:** Everything is controlled from a single `config.toml` file with automatic `0600`/ACL security permissions.
 
-## ⚙️ Config Example (`config.toml`)
+---
+
+## ⚙️ Configuration (`config.toml`)
+
+When launched for the first time, DBC generates a secure `config.toml` with restricted file permissions:
 
 ```toml
-time-zone = "UTC" # App and database timezone
-log-level = "warn" # Console log verbosity (debug, info, warn, error)
-backup-type = "local" # Choose: local, google-drive, or server
-password = "super_secure_password" # Using AES-256 encryption for ZIP archives (never lose it!)
+time-zone = "UTC" # App and database timezone (e.g. "Europe/Kyiv" or "UTC")
+log-level = "warn" # Log verbosity: debug, info, warn, error
+logs = true # Daily session logging to logs/latest.log
+backup-type = "local" # Options: local, google-drive, server
+password = "super_secure_password" # AES-256 archive encryption password
 
 [google-drive]
+rclone-path = "rclone" # Path to rclone executable
 drive-token = "token"
 client-id = "id"
 client-secret = "secret"
@@ -42,21 +54,51 @@ password = "strong_password"
 auto-start = false
 auto-backup = false
 backup-interval = 24 # in hours
+max-local-backups = 7 # local file retention limit
 ```
 
-## 🚀 Commands
-Use these commands to control your databases via the built-in interactive console:
+---
+
+## 🚀 Interactive Commands
+
+Control running databases via the built-in CLI shell:
 - `enable [name1,name2]` — Start one or multiple databases (separated by commas).
 - `disable [name1,name2]` — Stop one or multiple databases.
-- `reload [name1,name2]` — Reload the config file. If no names are provided, applies to all databases. Databases removed from config will be safely stopped.
-- `backup [name1,name2]` — Run a manual forced backup for specific databases (bypasses auto-backup setting). Double tap for all.
-- `status` — Show the real-time status of all configured databases.
-- `stop` — Safely stop all databases and the program. (Requires double-tap confirmation).
-- `help` — Show the list of available commands.
+- `reload [name1,name2]` — Reload configuration and apply changes. If no names provided, applies to all databases.
+- `backup [name1,name2]` — Run a manual backup. Double-tap `backup` within 5 seconds to back up all active databases.
+- `status` — Show the real-time status, port, and auto-backup state of all databases.
+- `stop` — Safely stop all databases and exit (requires double-tap confirmation).
+- `help` — Show available commands.
 
-## 🛠 Compilation and Start
-The project is compiled using Maven.
+---
+
+## 🛠️ Build and Run
+
+> 💡 You don't need to build from source! Ready-to-run executables are automatically compiled for all platforms and available for download on the **[Releases](https://github.com/Village-V-Studio/Database-Creator/releases)** page.
+
+### 1. Java (`DBC.jar`)
+Requires JDK 17+ and Maven:
 ```bash
-mvn clean package
+# Build from source
+cd java
+mvn clean package -Drevision=$(cat ../VERSION)
+
+# Run
 java -jar target/DBC.jar
 ```
+
+### 2. Python (`DBC.pyz`)
+Requires Python 3.11+:
+```bash
+# Build single-file executable archive
+cd python
+python build_pyz.py
+
+# Run
+python DBC.pyz
+```
+
+---
+
+## 📄 License
+This project is licensed under the terms of the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).

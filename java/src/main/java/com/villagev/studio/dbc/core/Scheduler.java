@@ -1,0 +1,99 @@
+package com.villagev.studio.dbc.core;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import com.villagev.studio.dbc.config.AppConfig;
+import com.villagev.studio.dbc.config.DatabaseConfig;
+import com.villagev.studio.dbc.config.Manager;
+
+public class Scheduler {
+    private final Manager configManager;
+    private final BackupManager backupManager;
+    private final ScheduledExecutorService executorService;
+    private final ExecutorService backupExecutor;
+    private final Map<String, Instant> lastBackupTimes = new ConcurrentHashMap<>();
+    private final Set<String> activeBackups = ConcurrentHashMap.newKeySet();
+
+    public Scheduler(Manager configManager, BackupManager backupManager) {
+        this.configManager = configManager;
+        this.backupManager = backupManager;
+        this.executorService = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "dbc-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+        this.backupExecutor = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "dbc-scheduled-backup");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    public void start() {
+        executorService.scheduleAtFixedRate(this::checkBackups, 1, 1, TimeUnit.MINUTES);
+    }
+
+    public void stop() {
+        executorService.shutdownNow();
+        backupExecutor.shutdown();
+        try {
+            if (!backupExecutor.awaitTermination(30, TimeUnit.SECONDS)) {
+                backupExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            backupExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void checkBackups() {
+        try {
+            AppConfig config = configManager.getConfig();
+            if (config == null)
+                return;
+            Instant now = Instant.now();
+            for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
+                String dbName = entry.getKey();
+                DatabaseConfig dbConfig = entry.getValue();
+                if (dbConfig == null || !dbConfig.isAutoBackup())
+                    continue;
+                if (!backupManager.isDatabaseRunning(dbName))
+                    continue;
+
+                Instant lastBackup = lastBackupTimes.get(dbName);
+                if (lastBackup == null) {
+                    Instant diskLastBackup = backupManager.getLatestBackupTime(dbName);
+                    if (diskLastBackup != null) {
+                        lastBackup = diskLastBackup;
+                        lastBackupTimes.put(dbName, diskLastBackup);
+                    }
+                }
+
+                long intervalMinutes = Math.max(1, dbConfig.getBackupInterval()) * 60L;
+                if (lastBackup == null || Duration.between(lastBackup, now).toMinutes() >= intervalMinutes) {
+                    if (activeBackups.add(dbName)) {
+                        backupExecutor.submit(() -> {
+                            try {
+                                boolean success = backupManager.runBackup(dbName, dbConfig, config, false);
+                                if (success) {
+                                    lastBackupTimes.put(dbName, Instant.now());
+                                }
+                            } finally {
+                                activeBackups.remove(dbName);
+                            }
+                        });
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Error during scheduled backup check: " + e.getMessage());
+        }
+    }
+}
