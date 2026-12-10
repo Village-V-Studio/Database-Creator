@@ -1,6 +1,6 @@
 import concurrent.futures
-import os
 import sys
+import threading
 import time
 from typing import List
 
@@ -26,8 +26,20 @@ class ConsoleManager:
         self.db_manager = db_manager
         self.backup_manager = backup_manager
         self.manual_backup_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._backup_futures: set[concurrent.futures.Future] = set()
+        self._futures_lock = threading.Lock()
         self.pending_command: str | None = None
         self.pending_command_time: float = 0.0
+
+    def _submit_backup(self, fn, *args) -> None:
+        fut = self.manual_backup_executor.submit(fn, *args)
+        with self._futures_lock:
+            self._backup_futures.add(fut)
+        fut.add_done_callback(lambda f: self._discard_future(f))
+
+    def _discard_future(self, fut: concurrent.futures.Future) -> None:
+        with self._futures_lock:
+            self._backup_futures.discard(fut)
 
     def start(self) -> None:
         print("Type 'help' for a list of commands.")
@@ -71,7 +83,11 @@ class ConsoleManager:
                     if not self._process_command(line):
                         break
         finally:
-            self.manual_backup_executor.shutdown(wait=True)
+            with self._futures_lock:
+                pending = set(self._backup_futures)
+            if pending:
+                concurrent.futures.wait(pending, timeout=30.0)
+            self.manual_backup_executor.shutdown(wait=False, cancel_futures=True)
 
     def _create_pt_completer(self):
         outer = self
@@ -145,7 +161,7 @@ class ConsoleManager:
         if action == "backup" and targets is None:
             if self.pending_command == "backup":
                 self.pending_command = None
-                self.manual_backup_executor.submit(self.backup_manager.backup_all_active, config, True)
+                self._submit_backup(self.backup_manager.backup_all_active, config, True)
                 print("Global backup process started in background...")
                 return True
             self.pending_command = "backup"
@@ -163,7 +179,7 @@ class ConsoleManager:
             if targets is not None:
                 names = self._resolve_db_names(targets, config)
                 if names:
-                    self.manual_backup_executor.submit(
+                    self._submit_backup(
                         lambda names=names, cfg=config: [
                             self.backup_manager.run_backup(n, cfg.databases[n], cfg, True) for n in names
                         ]
@@ -175,13 +191,13 @@ class ConsoleManager:
                 return True
             new_config = self.config_manager.get_config()
             if new_config.time_zone:
-                os.environ["TZ"] = new_config.time_zone.strip()
-                if hasattr(time, "tzset"):
-                    try:
-                        time.tzset()
-                    except Exception:
-                        pass
-            LogManager.set_log_level(new_config.log_level)
+                try:
+                    LogManager.apply_time_zone(new_config.time_zone)
+                except Exception:
+                    print(
+                        f"[WARNING] Invalid time-zone in config.toml: '{new_config.time_zone}' — keeping previous timezone."
+                    )
+            LogManager.update_config(new_config.logs, new_config.log_level)
             LogManager.debug(f"Log level updated to: {new_config.log_level.upper()}")
             if targets is not None:
                 for name in self._resolve_db_names(targets, config, new_config):

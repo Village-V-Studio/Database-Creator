@@ -15,6 +15,8 @@ import java.util.Properties;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import com.villagev.studio.dbc.core.LogManager;
+import com.villagev.studio.dbc.core.SecurityUtils;
 
 public class Main {
     private static File appLockFile;
@@ -28,14 +30,15 @@ public class Main {
         try {
             appLockFile = new File("dbc.lock");
             appLockFileStream = new RandomAccessFile(appLockFile, "rw");
+            SecurityUtils.secureFile(appLockFile.toPath());
             appFileLock = appLockFileStream.getChannel().tryLock();
             if (appFileLock == null) {
                 System.err.println(
                         "[CRITICAL] Another instance of Database Creator is already running in this directory.");
                 System.err.println("Only one instance is allowed to prevent database corruption and port conflicts.");
+                releaseAppLock();
                 System.exit(1);
             }
-            appLockFile.deleteOnExit();
         } catch (OverlappingFileLockException | IOException e) {
             System.err.println("[CRITICAL] Another instance of Database Creator is already running in this directory.");
             System.err.println("Only one instance is allowed to prevent database corruption and port conflicts.");
@@ -47,11 +50,11 @@ public class Main {
         com.villagev.studio.dbc.config.AppConfig config = configManager.getConfig();
 
         try {
-            ZoneId zoneId = ZoneId.of(config.getTimeZone());
+            ZoneId zoneId = LogManager.resolveZoneId(config.getTimeZone());
             TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
         } catch (DateTimeException e) {
             System.err.println("[CRITICAL] Invalid time-zone in config.toml: '" + config.getTimeZone() + "'");
-            System.err.println("Please specify a valid IANA time zone (e.g. 'Europe/Kyiv' or 'UTC').");
+            System.err.println("Please specify 'local', 'UTC', or a valid IANA time zone (e.g. 'Europe/Kyiv').");
             releaseAppLock();
             System.exit(1);
         }
@@ -59,7 +62,9 @@ public class Main {
         com.villagev.studio.dbc.core.LogManager.init(config.isLogs(), config.getLogLevel());
         System.setProperty("org.slf4j.simpleLogger.log.ch.vorburger.exec.ManagedProcess", "off");
 
-        System.out.println("Current timezone set to: " + TimeZone.getDefault().getID());
+        String tzSuffix = (config.getTimeZone() == null || config.getTimeZone().isBlank()
+                || "local".equalsIgnoreCase(config.getTimeZone().trim())) ? " (local)" : "";
+        System.out.println("Current timezone set to: " + TimeZone.getDefault().getID() + tzSuffix);
         System.out.println("Log level set to: " + config.getLogLevel().toUpperCase());
 
         checkRclone(config);
@@ -77,6 +82,7 @@ public class Main {
                 scheduler.stop();
                 dbManager.stopAll();
                 releaseAppLock();
+                LogManager.close();
             }
         }, "dbc-shutdown-hook"));
 
@@ -93,12 +99,13 @@ public class Main {
                 configManager, dbManager, backupManager);
         consoleManager.start();
 
+        System.out.println("Goodbye!");
         if (shuttingDown.compareAndSet(false, true)) {
             scheduler.stop();
             dbManager.stopAll();
             releaseAppLock();
+            LogManager.close();
         }
-        System.out.println("Goodbye!");
     }
 
     private static void releaseAppLock() {
@@ -111,12 +118,6 @@ public class Main {
         try {
             if (appLockFileStream != null) {
                 appLockFileStream.close();
-            }
-        } catch (Exception ignored) {
-        }
-        try {
-            if (appLockFile != null && appLockFile.exists()) {
-                appLockFile.delete();
             }
         } catch (Exception ignored) {
         }

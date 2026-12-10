@@ -1,9 +1,32 @@
 import datetime
+import os
 import re
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dbc.core.security import secure_path
+
+_INITIAL_TZ_ENV: str | None = os.environ.get("TZ")
+_INITIAL_LOCAL_TZ: datetime.tzinfo | None = datetime.datetime.now().astimezone().tzinfo
+
+
+def _detect_local_zone_label() -> str:
+    if _INITIAL_TZ_ENV:
+        return _INITIAL_TZ_ENV
+    try:
+        lt = Path("/etc/localtime")
+        if lt.is_symlink():
+            resolved = str(lt.resolve())
+            if "/zoneinfo/" in resolved:
+                return resolved.split("/zoneinfo/", 1)[1]
+    except Exception:
+        pass
+    name = datetime.datetime.now(_INITIAL_LOCAL_TZ).tzname()
+    return name or "system"
 
 
 class LogManager:
@@ -15,6 +38,7 @@ class LogManager:
     _main_thread_id: int | None = None
     _current_log_date: datetime.date | None = None
     _logs_enabled: bool = False
+    _zone_info: datetime.tzinfo | None = _INITIAL_LOCAL_TZ
     in_prompt = False
 
     LEVEL_WEIGHTS = {
@@ -26,18 +50,78 @@ class LogManager:
     }
 
     @classmethod
+    def apply_time_zone(cls, tz_name: str) -> str:
+        tz = (tz_name or "local").strip() or "local"
+        if tz.lower() == "local":
+            if _INITIAL_TZ_ENV is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = _INITIAL_TZ_ENV
+            if hasattr(time, "tzset"):
+                try:
+                    time.tzset()
+                except Exception:
+                    pass
+            cls._zone_info = datetime.datetime.now().astimezone().tzinfo or _INITIAL_LOCAL_TZ
+            return f"{_detect_local_zone_label()} (local)"
+
+        zi = ZoneInfo("UTC") if tz.upper() == "UTC" else ZoneInfo(tz)
+        os.environ["TZ"] = tz
+        if hasattr(time, "tzset"):
+            try:
+                time.tzset()
+            except Exception:
+                pass
+        cls._zone_info = zi
+        return tz
+
+    @classmethod
+    def set_time_zone(cls, tz_name: str) -> None:
+        if not tz_name:
+            return
+        try:
+            cls.apply_time_zone(tz_name)
+        except Exception:
+            pass
+
+    @classmethod
+    def now(cls) -> datetime.datetime:
+        if cls._zone_info is not None:
+            return datetime.datetime.now(cls._zone_info)
+        return datetime.datetime.now()
+
+    @classmethod
     def set_log_level(cls, level: str) -> None:
         if level:
             cls._log_level = level.strip().lower()
 
     @classmethod
+    def _current_weight(cls) -> int:
+        return cls.LEVEL_WEIGHTS.get(cls._log_level, 30)
+
+    @classmethod
     def is_debug(cls) -> bool:
-        return cls.LEVEL_WEIGHTS.get(cls._log_level, 30) <= 10
+        return cls._current_weight() <= 10
 
     @classmethod
     def debug(cls, message: str) -> None:
-        if cls.is_debug():
+        if cls._current_weight() <= 10:
             print(f"[DEBUG] {message}")
+
+    @classmethod
+    def info(cls, message: str) -> None:
+        if cls._current_weight() <= 20:
+            print(f"[INFO] {message}")
+
+    @classmethod
+    def warn(cls, message: str) -> None:
+        if cls._current_weight() <= 30:
+            print(f"[WARN] {message}")
+
+    @classmethod
+    def error(cls, message: str) -> None:
+        if cls._current_weight() <= 40:
+            print(f"[ERROR] {message}", file=sys.stderr)
 
     @classmethod
     def log_command(cls, cmd_line: str) -> None:
@@ -54,35 +138,74 @@ class LogManager:
     def init(cls, enable_logs: bool, log_level: str = "warn") -> None:
         cls._main_thread_id = threading.get_ident()
         cls.set_log_level(log_level)
-        cls._logs_enabled = enable_logs
-        if not enable_logs:
+        with cls._lock:
+            cls._logs_enabled = enable_logs
+            if not enable_logs:
+                return
+            cls._enable_file_logging_locked()
+
+    @classmethod
+    def update_config(cls, enable_logs: bool, log_level: str = "warn") -> None:
+        cls.set_log_level(log_level)
+        with cls._lock:
+            cls._logs_enabled = enable_logs
+            if enable_logs:
+                if cls._log_file is None:
+                    cls._enable_file_logging_locked()
+            else:
+                cls._close_locked()
+
+    @classmethod
+    def close(cls) -> None:
+        with cls._lock:
+            cls._logs_enabled = False
+            cls._close_locked()
+
+    @classmethod
+    def _enable_file_logging_locked(cls) -> None:
+        if cls._log_file is not None:
             return
         cls.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with cls._lock:
-            cls._rotate_if_new_day()
-            try:
-                cls._current_log_date = datetime.date.today()
-                if cls.LATEST_LOG.exists() and cls.LATEST_LOG.stat().st_size > 0:
-                    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    sep = (
-                        "\n============================================================\n"
-                        f"  NEW SESSION STARTED AT: {now_str}\n"
-                        "============================================================\n"
-                    )
-                    with open(cls.LATEST_LOG, "a", encoding="utf-8") as f:
-                        f.write(sep)
+        secure_path(cls.LOG_DIR, is_dir=True)
+        cls._rotate_if_new_day()
+        try:
+            cls._current_log_date = cls.now().date()
+            if cls.LATEST_LOG.exists() and cls.LATEST_LOG.stat().st_size > 0:
+                now_str = cls.now().strftime("%Y-%m-%d %H:%M:%S")
+                sep = (
+                    "\n============================================================\n"
+                    f"  NEW SESSION STARTED AT: {now_str}\n"
+                    "============================================================\n"
+                )
+                with open(cls.LATEST_LOG, "a", encoding="utf-8") as f:
+                    f.write(sep)
 
-                cls._log_file = open(cls.LATEST_LOG, "a", encoding="utf-8", buffering=1)
-                sys.stdout = _DualStream(sys.__stdout__, is_err=False)
-                sys.stderr = _DualStream(sys.__stderr__, is_err=True)
-            except Exception as e:
-                print(f"Failed to initialize file logger: {e}", file=sys.__stderr__)
+            cls._log_file = open(cls.LATEST_LOG, "a", encoding="utf-8", buffering=1)
+            secure_path(cls.LATEST_LOG, is_dir=False)
+            sys.stdout = _DualStream(sys.__stdout__, is_err=False)
+            sys.stderr = _DualStream(sys.__stderr__, is_err=True)
+        except Exception as e:
+            print(f"Failed to initialize file logger: {e}", file=sys.__stderr__)
+
+    @classmethod
+    def _close_locked(cls) -> None:
+        if isinstance(sys.stdout, _DualStream):
+            sys.stdout = sys.__stdout__
+        if isinstance(sys.stderr, _DualStream):
+            sys.stderr = sys.__stderr__
+        if cls._log_file is not None:
+            try:
+                cls._log_file.flush()
+                cls._log_file.close()
+            except Exception:
+                pass
+            cls._log_file = None
 
     @classmethod
     def _ensure_daily_rotation_locked(cls) -> None:
         if not cls._logs_enabled or cls._log_file is None:
             return
-        today = datetime.date.today()
+        today = cls.now().date()
         if cls._current_log_date is not None and cls._current_log_date != today:
             try:
                 cls._log_file.flush()
@@ -94,6 +217,7 @@ class LogManager:
             try:
                 cls._current_log_date = today
                 cls._log_file = open(cls.LATEST_LOG, "a", encoding="utf-8", buffering=1)
+                secure_path(cls.LATEST_LOG, is_dir=False)
             except Exception:
                 pass
 
@@ -102,8 +226,12 @@ class LogManager:
         if not cls.LATEST_LOG.exists():
             return
         try:
-            mtime = datetime.date.fromtimestamp(cls.LATEST_LOG.stat().st_mtime)
-            if mtime != datetime.date.today():
+            ts = cls.LATEST_LOG.stat().st_mtime
+            if cls._zone_info is not None:
+                mtime = datetime.datetime.fromtimestamp(ts, cls._zone_info).date()
+            else:
+                mtime = datetime.date.fromtimestamp(ts)
+            if mtime != cls.now().date():
                 cls._rotate_archive_for_date(mtime)
         except Exception as e:
             print(f"Failed to rotate logs: {e}", file=sys.__stderr__)
@@ -120,6 +248,7 @@ class LogManager:
                 archive = cls.LOG_DIR / f"{date_str}_{counter}.log"
                 counter += 1
             shutil.move(str(cls.LATEST_LOG), str(archive))
+            secure_path(archive, is_dir=False)
         except Exception as e:
             print(f"Failed to rotate logs: {e}", file=sys.__stderr__)
 
@@ -134,10 +263,6 @@ class _DualStream:
     def write(self, message: str) -> int:
         if not message:
             return 0
-
-        if not self.is_err and LogManager._log_level == "error":
-            if message.startswith("[DEBUG]"):
-                return len(message)
 
         with LogManager._lock:
             self.console_stream.write(message)

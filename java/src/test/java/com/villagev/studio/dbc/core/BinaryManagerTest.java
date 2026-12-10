@@ -115,9 +115,9 @@ public class BinaryManagerTest {
     @Test
     void testDatabaseConfigValidationAndConnectHost() {
         DatabaseConfig cfg = new DatabaseConfig();
-        assertEquals(3000, cfg.getPort());
+        assertEquals(3306, cfg.getPort());
         cfg.setPort(-10);
-        assertEquals(3000, cfg.getPort());
+        assertEquals(3306, cfg.getPort());
         cfg.setPort(3307);
         assertEquals(3307, cfg.getPort());
         cfg.setBackupInterval(0);
@@ -129,8 +129,9 @@ public class BinaryManagerTest {
         assertEquals("192.168.1.25", DatabaseManager.resolveConnectHost("192.168.1.25"));
 
         AppConfig appCfg = new AppConfig();
+        assertEquals("local", appCfg.getTimeZone());
         appCfg.setTimeZone(null);
-        assertEquals("UTC", appCfg.getTimeZone());
+        assertEquals("local", appCfg.getTimeZone());
     }
 
     @Test

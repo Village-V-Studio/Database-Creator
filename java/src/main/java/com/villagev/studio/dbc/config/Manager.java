@@ -1,6 +1,18 @@
 package com.villagev.studio.dbc.config;
 
 import java.io.File;
+import java.io.Writer;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.Set;
+import com.villagev.studio.dbc.core.SecurityUtils;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.dataformat.toml.TomlMapper;
@@ -22,7 +34,7 @@ public class Manager {
             createDefaultConfig(configFile);
         }
         if (configFile.exists()) {
-            secureFile(configFile);
+            SecurityUtils.secureFile(configFile.toPath());
         }
         try {
             this.currentConfig = tomlMapper.readValue(configFile, AppConfig.class);
@@ -41,7 +53,7 @@ public class Manager {
     }
 
     private void createDefaultConfig(File configFile) {
-        String defaultToml = "time-zone = \"UTC\"\n" +
+        String defaultToml = "time-zone = \"local\"\n" +
                 "log-level = \"warn\"\n" +
                 "logs = true\n" +
                 "backup-type = \"local\"\n" +
@@ -60,7 +72,7 @@ public class Manager {
                 "drive-folder = \"DBC_Backups/\"\n\n" +
                 "[database.example]\n" +
                 "ip = \"127.0.0.1\"\n" +
-                "port = 3000\n" +
+                "port = 3306\n" +
                 "username = \"root\"\n" +
                 "password = \"password\"\n" +
                 "auto-start = false\n" +
@@ -68,7 +80,21 @@ public class Manager {
                 "backup-interval = 24\n" +
                 "max-local-backups = 7\n";
         try {
-            java.nio.file.Files.writeString(configFile.toPath(), defaultToml, java.nio.charset.StandardCharsets.UTF_8);
+            Path path = configFile.toPath();
+            if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                Set<PosixFilePermission> perms = EnumSet.of(
+                        PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE);
+                try (SeekableByteChannel ch = Files.newByteChannel(path,
+                        EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+                        PosixFilePermissions.asFileAttribute(perms));
+                        Writer w = Channels.newWriter(ch, StandardCharsets.UTF_8)) {
+                    w.write(defaultToml);
+                }
+            } else {
+                Files.writeString(path, defaultToml, StandardCharsets.UTF_8);
+                SecurityUtils.secureFile(path);
+            }
             System.out.println("Generated default configuration file: " + CONFIG_FILE_NAME);
         } catch (Exception e) {
             System.err.println("Failed to generate default configuration: " + e.getMessage());
@@ -77,45 +103,5 @@ public class Manager {
 
     public AppConfig getConfig() {
         return currentConfig;
-    }
-
-    private void secureFile(File file) {
-        try {
-            java.nio.file.Path path = file.toPath();
-            if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-                java.util.Set<java.nio.file.attribute.PosixFilePermission> perms = new java.util.HashSet<>();
-                perms.add(java.nio.file.attribute.PosixFilePermission.OWNER_READ);
-                perms.add(java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
-                java.nio.file.Files.setPosixFilePermissions(path, perms);
-            } else if (path.getFileSystem().supportedFileAttributeViews().contains("acl")) {
-                java.nio.file.attribute.AclFileAttributeView aclView = java.nio.file.Files.getFileAttributeView(path,
-                        java.nio.file.attribute.AclFileAttributeView.class);
-                java.nio.file.attribute.UserPrincipal owner = java.nio.file.Files.getOwner(path);
-                java.nio.file.attribute.AclEntry entry = java.nio.file.attribute.AclEntry.newBuilder()
-                        .setType(java.nio.file.attribute.AclEntryType.ALLOW)
-                        .setPrincipal(owner)
-                        .setPermissions(
-                                java.nio.file.attribute.AclEntryPermission.READ_DATA,
-                                java.nio.file.attribute.AclEntryPermission.WRITE_DATA,
-                                java.nio.file.attribute.AclEntryPermission.APPEND_DATA,
-                                java.nio.file.attribute.AclEntryPermission.READ_NAMED_ATTRS,
-                                java.nio.file.attribute.AclEntryPermission.WRITE_NAMED_ATTRS,
-                                java.nio.file.attribute.AclEntryPermission.EXECUTE,
-                                java.nio.file.attribute.AclEntryPermission.READ_ATTRIBUTES,
-                                java.nio.file.attribute.AclEntryPermission.WRITE_ATTRIBUTES,
-                                java.nio.file.attribute.AclEntryPermission.DELETE,
-                                java.nio.file.attribute.AclEntryPermission.READ_ACL,
-                                java.nio.file.attribute.AclEntryPermission.SYNCHRONIZE)
-                        .build();
-                aclView.setAcl(java.util.Collections.singletonList(entry));
-            } else {
-                file.setReadable(false, false);
-                file.setReadable(true, true);
-                file.setWritable(false, false);
-                file.setWritable(true, true);
-            }
-        } catch (Exception e) {
-            System.err.println("Warning: Failed to set strict file permissions for " + file.getName());
-        }
     }
 }

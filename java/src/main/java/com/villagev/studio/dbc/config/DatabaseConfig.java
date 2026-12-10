@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 public class DatabaseConfig {
     private String ip = "127.0.0.1";
-    private int port = 3000;
+    private int port = 3306;
     private String username = "root";
     private char[] password = "password".toCharArray();
 
@@ -33,7 +33,7 @@ public class DatabaseConfig {
     }
 
     public void setPort(int port) {
-        this.port = (port > 0 && port <= 65535) ? port : 3000;
+        this.port = (port > 0 && port <= 65535) ? port : 3306;
     }
 
     public String getUsername() {

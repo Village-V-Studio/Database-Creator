@@ -4,7 +4,7 @@
 
 DBC runs isolated databases without requiring a central MySQL daemon installation and is available in two synchronized distributions:
 - **☕ Java Edition (`DBC.jar`)**: Bundled with embedded MariaDB engine binaries. Requires **Java 17+**.
-- **🐍 Python Edition (`DBC.pyz`)**: Universal single-file cross-platform ZipApp. Requires **Python 3.11+**.
+- **🐍 Python Edition (`DBC.pyz`)**: Universal single-file cross-platform ZipApp. Requires **Python 3.10+**.
 
 ---
 
@@ -16,7 +16,7 @@ Setting up isolated databases for multiple applications or microservices typical
 - **Zero Complex Setup:** Run isolated databases out of the box on **Windows, Linux (x86_64 & ARM64), and macOS**.
 - **Process Isolation:** Each database runs as an independent, isolated process on its own port. If one instance encounters issues, other databases remain unaffected.
 - **Self-Healing Watchdog:** An internal watchdog monitors database responsiveness every 30 seconds and automatically recovers failed processes.
-- **Encrypted Multi-Cloud Backups:** Automated and manual logical backups with **AES-256 ZIP encryption**. Supports local retention, Google Drive (via `rclone`), and remote servers via SFTP.
+- **Encrypted Multi-Cloud Backups:** Automated and manual logical backups with **AES-256 ZIP encryption**. Supports local retention, Google Drive (via `rclone`), and remote servers via SFTP (built-in JSch in Java; `paramiko`, OpenSSH `sftp`, or `rclone` in Python).
 - **Single TOML Config:** Everything is controlled from a single `config.toml` file with automatic `0600`/ACL security permissions.
 
 ---
@@ -26,7 +26,7 @@ Setting up isolated databases for multiple applications or microservices typical
 When launched for the first time, DBC generates a secure `config.toml` with restricted file permissions:
 
 ```toml
-time-zone = "UTC" # App and database timezone (e.g. "Europe/Kyiv" or "UTC")
+time-zone = "local" # App and database timezone ("local", "UTC", or IANA e.g. "Europe/Kyiv")
 log-level = "warn" # Log verbosity: debug, info, warn, error
 logs = true # Daily session logging to logs/latest.log
 backup-type = "local" # Options: local, google-drive, server
@@ -48,13 +48,13 @@ remote-folder = "/backups"
 
 [database.example]
 ip = "127.0.0.1"
-port = 3006
+port = 3306
 username = "root"
 password = "strong_password"
 auto-start = false
 auto-backup = false
 backup-interval = 24 # in hours
-max-local-backups = 7 # local file retention limit
+max-local-backups = 7 # local file retention limit (0 = keep all local backups)
 ```
 
 ---
@@ -88,7 +88,7 @@ java -jar target/DBC.jar
 ```
 
 ### 2. Python (`DBC.pyz`)
-Requires Python 3.11+:
+Requires Python 3.10+:
 ```bash
 # Build single-file executable archive
 cd python

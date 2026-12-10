@@ -9,13 +9,17 @@ from dbc.core.backup_manager import BackupManager
 
 
 class Scheduler:
+    RETRY_BACKOFF_MINUTES = 15.0
+
     def __init__(self, config_manager: ConfigManager, backup_manager: BackupManager):
         self.config_manager = config_manager
         self.backup_manager = backup_manager
         self._stop_event = threading.Event()
         self._backup_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._last_backup_times: Dict[str, float] = {}
+        self._last_attempt_times: Dict[str, float] = {}
         self._active_backups: Set[str] = set()
+        self._futures: Set[concurrent.futures.Future] = set()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
@@ -25,7 +29,11 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._backup_executor.shutdown(wait=True)
+        with self._lock:
+            pending = set(self._futures)
+        if pending:
+            concurrent.futures.wait(pending, timeout=30.0)
+        self._backup_executor.shutdown(wait=False, cancel_futures=True)
 
     def _loop(self) -> None:
         while not self._stop_event.wait(60.0):
@@ -43,6 +51,10 @@ class Scheduler:
                 if not self.backup_manager.is_database_running(db_name):
                     continue
 
+                last_attempt = self._last_attempt_times.get(db_name)
+                if last_attempt is not None and (now - last_attempt) / 60.0 < self.RETRY_BACKOFF_MINUTES:
+                    continue
+
                 last_backup = self._last_backup_times.get(db_name)
                 if last_backup is None:
                     disk_last = self.backup_manager.get_latest_backup_time(db_name)
@@ -54,7 +66,7 @@ class Scheduler:
                 interval_minutes = max(1, db_config.backup_interval) * 60.0
                 if elapsed_minutes >= interval_minutes:
                     with self._lock:
-                        if db_name in self._active_backups:
+                        if db_name in self._active_backups or self._stop_event.is_set():
                             continue
                         self._active_backups.add(db_name)
 
@@ -64,8 +76,16 @@ class Scheduler:
                                 self._last_backup_times[n] = time.time()
                         finally:
                             with self._lock:
+                                self._last_attempt_times[n] = time.time()
                                 self._active_backups.discard(n)
 
-                    self._backup_executor.submit(_task)
+                    fut = self._backup_executor.submit(_task)
+                    with self._lock:
+                        self._futures.add(fut)
+                    fut.add_done_callback(lambda f: self._discard_future(f))
         except Exception as e:
             print(f"Error during scheduled backup check: {e}", file=sys.stderr)
+
+    def _discard_future(self, fut: concurrent.futures.Future) -> None:
+        with self._lock:
+            self._futures.discard(fut)

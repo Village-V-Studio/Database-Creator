@@ -1,6 +1,8 @@
 import atexit
+import importlib.util
 import os
 import pkgutil
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,6 +16,7 @@ from dbc.core.backup_manager import BackupManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
 from dbc.core.scheduler import Scheduler
+from dbc.core.security import secure_path
 
 
 def get_version() -> str:
@@ -52,7 +55,8 @@ def _fix_working_directory() -> None:
 
 
 def _acquire_app_lock(lock_path: Path):
-    lock_file = open(lock_path, "a+", encoding="utf-8")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_file = os.fdopen(fd, "r+", encoding="utf-8")
     try:
         if os.name == "nt":
             import msvcrt
@@ -64,7 +68,8 @@ def _acquire_app_lock(lock_path: Path):
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        secure_path(lock_path, is_dir=False)
         return lock_file
     except Exception:
         try:
@@ -80,23 +85,42 @@ def _check_rclone(config: AppConfig) -> None:
     btype = config.backup_type.lower()
     if btype not in ("google-drive", "gdrive", "server"):
         return
+
     rclone_path = config.google_drive.rclone_path or "rclone"
     p = Path(rclone_path)
-    if p.name not in ("rclone", "rclone.exe") or (
-        rclone_path not in ("rclone", "rclone.exe") and not (p.is_absolute() and p.exists())
-    ):
-        print("\n[WARNING] Security: rclone-path must be 'rclone', 'rclone.exe', or a valid absolute path.")
-        print("[WARNING] Cloud/remote backups will be disabled.\n")
+    rclone_path_valid = p.name in ("rclone", "rclone.exe") and (
+        rclone_path in ("rclone", "rclone.exe") or (p.is_absolute() and p.exists())
+    )
+
+    if btype in ("google-drive", "gdrive"):
+        if not rclone_path_valid:
+            print("\n[WARNING] Security: rclone-path must be 'rclone', 'rclone.exe', or a valid absolute path.")
+            print("[WARNING] Cloud backups to Google Drive will be disabled.\n")
+            return
+        try:
+            res = subprocess.run([rclone_path, "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if res.returncode == 0:
+                print("Rclone detected! Cloud backups are available.")
+            else:
+                raise RuntimeError()
+        except Exception:
+            print("\n[WARNING] 'rclone' is not installed or not found in PATH!")
+            print("[WARNING] Cloud backups to Google Drive will not work.")
+            print("[WARNING] Local encrypted .zip backups will still be created.\n")
         return
-    try:
-        res = subprocess.run([rclone_path, "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        if res.returncode == 0:
-            print("Rclone detected! Cloud backups are available.")
-        else:
-            raise RuntimeError()
-    except Exception:
-        print("\n[WARNING] 'rclone' is not installed or not found in PATH!")
-        print("[WARNING] Cloud/remote backups will not work.")
+
+    has_paramiko = importlib.util.find_spec("paramiko") is not None
+    has_sftp = shutil.which("sftp") is not None
+    has_rclone = False
+    if rclone_path_valid:
+        try:
+            res = subprocess.run([rclone_path, "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            has_rclone = res.returncode == 0
+        except Exception:
+            has_rclone = False
+    if not (has_paramiko or has_sftp or has_rclone):
+        print("\n[WARNING] No SFTP client detected (neither 'paramiko', OpenSSH 'sftp', nor 'rclone').")
+        print("[WARNING] Remote SFTP backups will not work.")
         print("[WARNING] Local encrypted .zip backups will still be created.\n")
 
 
@@ -113,30 +137,19 @@ def main() -> int:
         config_manager.load_config()
         config = config_manager.get_config()
 
-        tz_name = config.time_zone.strip()
-        if tz_name.upper() != "UTC":
+        try:
+            tz_label = LogManager.apply_time_zone(config.time_zone)
+        except Exception:
+            print(f"[CRITICAL] Invalid time-zone in config.toml: '{config.time_zone}'", file=sys.stderr)
+            print("Please specify 'local', 'UTC', or a valid IANA time zone (e.g. 'Europe/Kyiv').", file=sys.stderr)
             try:
-                from zoneinfo import ZoneInfo
-                ZoneInfo(tz_name)
-            except Exception:
-                print(f"[CRITICAL] Invalid time-zone in config.toml: '{config.time_zone}'", file=sys.stderr)
-                print("Please specify a valid IANA time zone (e.g. 'Europe/Kyiv' or 'UTC').", file=sys.stderr)
-                try:
-                    lock_handle.close()
-                    lock_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                sys.exit(1)
-
-        os.environ["TZ"] = tz_name
-        if hasattr(time, "tzset"):
-            try:
-                time.tzset()
+                lock_handle.close()
             except Exception:
                 pass
+            sys.exit(1)
 
         LogManager.init(config.logs, config.log_level)
-        print(f"Current timezone set to: {config.time_zone}")
+        print(f"Current timezone set to: {tz_label}")
         print(f"Log level set to: {config.log_level.upper()}")
 
         _check_rclone(config)
@@ -147,7 +160,7 @@ def main() -> int:
 
         shutting_down = False
 
-        def _shutdown():
+        def _shutdown(close_logs: bool = True):
             nonlocal shutting_down
             if not shutting_down:
                 shutting_down = True
@@ -157,9 +170,10 @@ def main() -> int:
                 try:
                     if lock_handle is not None:
                         lock_handle.close()
-                    lock_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+                if close_logs:
+                    LogManager.close()
 
         def _sig_handler(sig, frame):
             if not shutting_down:
@@ -181,8 +195,9 @@ def main() -> int:
         console = ConsoleManager(config_manager, db_manager, backup_manager)
         console.start()
 
-        _shutdown()
+        _shutdown(close_logs=False)
         print("Goodbye!")
+        LogManager.close()
         return 0
     except SystemExit:
         raise

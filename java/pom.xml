@@ -9,7 +9,7 @@
     <version>${revision}</version>
 
     <properties>
-        <revision>1.2</revision>
+        <revision>1.2.2</revision>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
         <maven.compiler.release>17</maven.compiler.release>
@@ -113,6 +113,7 @@
                         <manifestEntries>
                             <Implementation-Version>${project.version}</Implementation-Version>
                             <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                            <Multi-Release>true</Multi-Release>
                         </manifestEntries>
                     </archive>
                 </configuration>
@@ -138,13 +139,13 @@
                                         <exclude>META-INF/*.RSA</exclude>
                                         <exclude>META-INF/DEPENDENCIES</exclude>
                                         <exclude>META-INF/maven/**</exclude>
-                                        <exclude>META-INF/versions/**</exclude>
+                                        <exclude>META-INF/versions/*/module-info.class</exclude>
+                                        <exclude>META-INF/versions/*/OSGI-INF/**</exclude>
                                         <exclude>META-INF/MANIFEST.MF</exclude>
                                         <exclude>*.txt</exclude>
                                         <exclude>*.md</exclude>
                                         <exclude>NOTICE</exclude>
                                         <exclude>module-info.class</exclude>
-                                        <exclude>META-INF/versions/*/module-info.class</exclude>
                                         <exclude>META-INF/FastDoubleParser-LICENSE</exclude>
                                         <exclude>META-INF/FastDoubleParser-ThirdParty-LICENSE</exclude>
                                         <exclude>META-INF/Schubfach-LICENSE</exclude>
@@ -162,6 +163,7 @@
                                     <manifestEntries>
                                         <Implementation-Version>${project.version}</Implementation-Version>
                                         <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                                        <Multi-Release>true</Multi-Release>
                                     </manifestEntries>
                                 </transformer>
                             </transformers>

@@ -7,7 +7,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -24,22 +29,22 @@ public class BinaryManager {
     }
 
     public static boolean isLinux() {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        return os.contains("linux") || os.contains("nix") || os.contains("nux");
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        return os.contains("linux") || os.contains("nix") || os.contains("nux") || os.contains("bsd");
     }
 
     public static boolean isArm64() {
-        String arch = System.getProperty("os.arch", "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
         return arch.matches("^(aarch64|arm64|armv8.*)$");
     }
 
     public static boolean isX86_64() {
-        String arch = System.getProperty("os.arch", "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
         return arch.matches("^(x86_64|amd64|x64)$");
     }
 
     public static boolean isCustomBinariesNeeded() {
-        return isLinux() && isArm64();
+        return (isLinux() && !isX86_64()) || (isMac() && !isArm64());
     }
 
     public static boolean isCustomBinariesMode() {
@@ -155,7 +160,7 @@ public class BinaryManager {
             return false;
         }
         String ext = isWindows() ? ".exe" : "";
-        String[] candidates = { "my_print_defaults" + ext, "mariadbd" + ext, "mysqld" + ext };
+        String[] candidates = { "mariadbd" + ext, "mysqld" + ext, "my_print_defaults" + ext };
         File testExe = null;
         for (String name : candidates) {
             File f = new File(binDir, name);
@@ -169,7 +174,7 @@ public class BinaryManager {
         }
         ensureExecutablePermissions(binariesDir);
         try {
-            ProcessBuilder pb = new ProcessBuilder(testExe.getAbsolutePath(), "--help");
+            ProcessBuilder pb = new ProcessBuilder(testExe.getAbsolutePath(), "--version");
             configureLibraryEnvironment(pb.environment(), binariesDir);
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             pb.redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -177,6 +182,10 @@ public class BinaryManager {
             boolean finished = p.waitFor(5, TimeUnit.SECONDS);
             if (!finished) {
                 p.destroyForcibly();
+                return false;
+            }
+            if (p.exitValue() != 0) {
+                return false;
             }
         } catch (IOException e) {
             return false;
@@ -239,24 +248,28 @@ public class BinaryManager {
                 cleanBinariesDir(binariesDir);
             }
         }
-        if (!isWindows()) {
-            if (isCustomBinariesNeeded()) {
-                System.out.println("[BinaryManager] Detected Linux ARM64 (aarch64) environment.");
-            }
-            System.out.println("[BinaryManager] Checking for system-installed MariaDB engine...");
-            if (linkSystemMariaDB(binariesDir)) {
-                ensureExecutablePermissions(binariesDir);
-                customBinariesMode = true;
-                System.out.println("[BinaryManager] Successfully configured native MariaDB from system!");
-                return true;
-            }
-            if (tryInstallSystemMariaDB(binariesDir)) {
-                ensureExecutablePermissions(binariesDir);
-                customBinariesMode = true;
-                System.out.println("[BinaryManager] Successfully installed and configured MariaDB!");
-                return true;
-            }
-            System.err.println("\n[BinaryManager] MariaDB engine was not found on this system.");
+        if (isCustomBinariesNeeded()) {
+            System.out.println("[BinaryManager] Detected " + System.getProperty("os.name") + " ("
+                    + System.getProperty("os.arch") + ") — using native system MariaDB engine.");
+        }
+        System.out.println("[BinaryManager] Checking for system-installed MariaDB engine...");
+        if (linkSystemMariaDB(binariesDir)) {
+            ensureExecutablePermissions(binariesDir);
+            customBinariesMode = true;
+            System.out.println("[BinaryManager] Successfully configured native MariaDB from system!");
+            return true;
+        }
+        if (!isWindows() && tryInstallSystemMariaDB(binariesDir)) {
+            ensureExecutablePermissions(binariesDir);
+            customBinariesMode = true;
+            System.out.println("[BinaryManager] Successfully installed and configured MariaDB!");
+            return true;
+        }
+        System.err.println("\n[BinaryManager] MariaDB engine was not found on this system.");
+        if (isWindows()) {
+            System.err.println(
+                    "[BinaryManager] Please install MariaDB Server & Client or place binaries in 'mariaDB_binaries/'.\n");
+        } else {
             System.err.println("[BinaryManager] To run Database Creator, please install MariaDB:");
             System.err.println("       sudo apt update && sudo apt install -y mariadb-server mariadb-client");
             System.err.println(
@@ -334,29 +347,79 @@ public class BinaryManager {
         }
     }
 
+    private static List<String> getSearchPaths() {
+        if (isWindows()) {
+            List<String> winPaths = new ArrayList<>();
+            for (String envVar : new String[] { "ProgramFiles", "ProgramFiles(x86)" }) {
+                String base = System.getenv(envVar);
+                if (base == null || base.isBlank()) {
+                    continue;
+                }
+                File baseDir = new File(base);
+                if (baseDir.isDirectory()) {
+                    File[] children = baseDir.listFiles();
+                    if (children != null) {
+                        Arrays.sort(children, Collections.reverseOrder());
+                        for (File child : children) {
+                            if (child.isDirectory() && child.getName().toLowerCase(Locale.ROOT).startsWith("mariadb")) {
+                                File bin = new File(child, "bin");
+                                if (bin.isDirectory()) {
+                                    winPaths.add(bin.getAbsolutePath());
+                                }
+                            }
+                        }
+                    }
+                    File mysqlRoot = new File(baseDir, "MySQL");
+                    if (mysqlRoot.isDirectory()) {
+                        File[] mysqlChildren = mysqlRoot.listFiles();
+                        if (mysqlChildren != null) {
+                            Arrays.sort(mysqlChildren, Collections.reverseOrder());
+                            for (File child : mysqlChildren) {
+                                if (child.isDirectory()
+                                        && child.getName().toLowerCase(Locale.ROOT).startsWith("mysql server")) {
+                                    File bin = new File(child, "bin");
+                                    if (bin.isDirectory()) {
+                                        winPaths.add(bin.getAbsolutePath());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (String extra : new String[] { "C:\\xampp\\mysql\\bin", "C:\\wamp64\\bin\\mariadb",
+                    "C:\\laragon\\bin\\mysql" }) {
+                if (new File(extra).isDirectory()) {
+                    winPaths.add(extra);
+                }
+            }
+            return winPaths;
+        }
+        return Arrays.asList(
+                "/usr/sbin", "/usr/bin", "/usr/libexec", "/usr/scripts",
+                "/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin");
+    }
+
+    private static File findInSearchPaths(List<String> searchPaths, String... names) {
+        for (String name : names) {
+            for (String dir : searchPaths) {
+                File f = new File(dir, name);
+                if (f.isFile() && f.canExecute()) {
+                    return f;
+                }
+            }
+            File inPath = findExecutableInPath(name);
+            if (inPath != null) {
+                return inPath;
+            }
+        }
+        return null;
+    }
+
     public static boolean linkSystemMariaDB(File binariesDir) {
-        String[] serverLocations = {
-                "/usr/bin/mariadbd", "/usr/sbin/mariadbd",
-                "/usr/libexec/mariadbd", "/usr/libexec/mysqld",
-                "/usr/bin/mysqld", "/usr/sbin/mysqld",
-                "/usr/local/bin/mariadbd", "/usr/local/sbin/mariadbd",
-                "/usr/local/bin/mysqld", "/usr/local/sbin/mysqld",
-                "/opt/homebrew/bin/mariadbd", "/opt/homebrew/bin/mysqld"
-        };
-        File serverExe = null;
-        for (String loc : serverLocations) {
-            File f = new File(loc);
-            if (f.exists() && f.canExecute()) {
-                serverExe = f;
-                break;
-            }
-        }
-        if (serverExe == null) {
-            serverExe = findExecutableInPath("mariadbd");
-            if (serverExe == null) {
-                serverExe = findExecutableInPath("mysqld");
-            }
-        }
+        String ext = isWindows() ? ".exe" : "";
+        List<String> searchPaths = getSearchPaths();
+        File serverExe = findInSearchPaths(searchPaths, "mariadbd" + ext, "mysqld" + ext);
         if (serverExe == null) {
             return false;
         }
@@ -377,61 +440,59 @@ public class BinaryManager {
             }
         }
         shareDir.mkdirs();
-        safeLinkOrCopy(serverExe, new File(binDir, "mariadbd"));
-        safeLinkOrCopy(serverExe, new File(binDir, "mysqld"));
-        safeLinkOrCopy(serverExe, new File(sbinDir, "mariadbd"));
-        safeLinkOrCopy(serverExe, new File(sbinDir, "mysqld"));
-        safeLinkOrCopy(serverExe, new File(libexecDir, "mariadbd"));
-        safeLinkOrCopy(serverExe, new File(libexecDir, "mysqld"));
+        safeLinkOrCopy(serverExe, new File(binDir, "mariadbd" + ext));
+        safeLinkOrCopy(serverExe, new File(binDir, "mysqld" + ext));
+        safeLinkOrCopy(serverExe, new File(sbinDir, "mariadbd" + ext));
+        safeLinkOrCopy(serverExe, new File(sbinDir, "mysqld" + ext));
+        safeLinkOrCopy(serverExe, new File(libexecDir, "mariadbd" + ext));
+        safeLinkOrCopy(serverExe, new File(libexecDir, "mysqld" + ext));
 
-        File printDefaults = findExecutable("my_print_defaults", "/usr/bin/my_print_defaults",
-                "/usr/sbin/my_print_defaults", "/usr/libexec/my_print_defaults", "/usr/local/bin/my_print_defaults",
-                "/opt/homebrew/bin/my_print_defaults");
+        File printDefaults = findInSearchPaths(searchPaths, "my_print_defaults" + ext);
         if (printDefaults != null) {
-            safeLinkOrCopy(printDefaults, new File(binDir, "my_print_defaults"));
-            safeLinkOrCopy(printDefaults, new File(sbinDir, "my_print_defaults"));
-            safeLinkOrCopy(printDefaults, new File(libexecDir, "my_print_defaults"));
+            safeLinkOrCopy(printDefaults, new File(binDir, "my_print_defaults" + ext));
+            safeLinkOrCopy(printDefaults, new File(sbinDir, "my_print_defaults" + ext));
+            safeLinkOrCopy(printDefaults, new File(libexecDir, "my_print_defaults" + ext));
         }
-        File admin = findExecutable("mysqladmin", "/usr/bin/mysqladmin", "/usr/bin/mariadb-admin",
-                "/usr/local/bin/mariadb-admin", "/usr/local/bin/mysqladmin", "/opt/homebrew/bin/mariadb-admin");
+        File admin = findInSearchPaths(searchPaths, "mariadb-admin" + ext, "mysqladmin" + ext);
         if (admin != null) {
-            safeLinkOrCopy(admin, new File(binDir, "mysqladmin"));
-            safeLinkOrCopy(admin, new File(binDir, "mariadb-admin"));
-            safeLinkOrCopy(admin, new File(sbinDir, "mysqladmin"));
-            safeLinkOrCopy(admin, new File(sbinDir, "mariadb-admin"));
+            safeLinkOrCopy(admin, new File(binDir, "mysqladmin" + ext));
+            safeLinkOrCopy(admin, new File(binDir, "mariadb-admin" + ext));
+            safeLinkOrCopy(admin, new File(sbinDir, "mysqladmin" + ext));
+            safeLinkOrCopy(admin, new File(sbinDir, "mariadb-admin" + ext));
         }
-        File dump = findExecutable("mariadb-dump", "/usr/bin/mariadb-dump", "/usr/bin/mysqldump",
-                "/usr/local/bin/mariadb-dump", "/usr/local/bin/mysqldump", "/opt/homebrew/bin/mariadb-dump");
+        File dump = findInSearchPaths(searchPaths, "mariadb-dump" + ext, "mysqldump" + ext);
         if (dump != null) {
-            safeLinkOrCopy(dump, new File(binDir, "mysqldump"));
-            safeLinkOrCopy(dump, new File(binDir, "mariadb-dump"));
+            safeLinkOrCopy(dump, new File(binDir, "mysqldump" + ext));
+            safeLinkOrCopy(dump, new File(binDir, "mariadb-dump" + ext));
         }
-        File client = findExecutable("mariadb", "/usr/bin/mariadb", "/usr/bin/mysql",
-                "/usr/local/bin/mariadb", "/usr/local/bin/mysql", "/opt/homebrew/bin/mariadb");
+        File client = findInSearchPaths(searchPaths, "mariadb" + ext, "mysql" + ext);
         if (client != null) {
-            safeLinkOrCopy(client, new File(binDir, "mariadb"));
-            safeLinkOrCopy(client, new File(binDir, "mysql"));
+            safeLinkOrCopy(client, new File(binDir, "mariadb" + ext));
+            safeLinkOrCopy(client, new File(binDir, "mysql" + ext));
         }
-        File installDb = findExecutable("mariadb-install-db", "/usr/bin/mariadb-install-db",
-                "/usr/bin/mysql_install_db", "/usr/scripts/mariadb-install-db",
-                "/usr/local/bin/mariadb-install-db", "/opt/homebrew/bin/mariadb-install-db");
+        File installDb = findInSearchPaths(searchPaths, "mariadb-install-db" + ext, "mysql_install_db" + ext);
         if (installDb != null) {
-            safeLinkOrCopy(installDb, new File(scriptsDir, "mariadb-install-db"));
-            safeLinkOrCopy(installDb, new File(scriptsDir, "mysql_install_db"));
-            safeLinkOrCopy(installDb, new File(binDir, "mariadb-install-db"));
-            safeLinkOrCopy(installDb, new File(binDir, "mysql_install_db"));
-            safeLinkOrCopy(installDb, new File(sbinDir, "mariadb-install-db"));
-            safeLinkOrCopy(installDb, new File(sbinDir, "mysql_install_db"));
+            safeLinkOrCopy(installDb, new File(scriptsDir, "mariadb-install-db" + ext));
+            safeLinkOrCopy(installDb, new File(scriptsDir, "mysql_install_db" + ext));
+            safeLinkOrCopy(installDb, new File(binDir, "mariadb-install-db" + ext));
+            safeLinkOrCopy(installDb, new File(binDir, "mysql_install_db" + ext));
+            safeLinkOrCopy(installDb, new File(sbinDir, "mariadb-install-db" + ext));
+            safeLinkOrCopy(installDb, new File(sbinDir, "mysql_install_db" + ext));
         }
-        File resolveip = findExecutable("resolveip", "/usr/bin/resolveip", "/usr/sbin/resolveip",
-                "/usr/libexec/resolveip", "/usr/local/bin/resolveip", "/opt/homebrew/bin/resolveip");
+        File resolveip = findInSearchPaths(searchPaths, "resolveip" + ext);
         if (resolveip != null) {
-            safeLinkOrCopy(resolveip, new File(binDir, "resolveip"));
-            safeLinkOrCopy(resolveip, new File(sbinDir, "resolveip"));
+            safeLinkOrCopy(resolveip, new File(binDir, "resolveip" + ext));
+            safeLinkOrCopy(resolveip, new File(sbinDir, "resolveip" + ext));
         }
+        File serverParent = serverExe.getParentFile() != null ? serverExe.getParentFile().getParentFile() : null;
         File helpTablesSource = null;
-        for (String scPath : new String[] { "/usr/share/mysql", "/usr/share/mariadb", "/usr/local/share/mysql",
-                "/usr/local/share/mariadb", "/opt/homebrew/share/mariadb", "/opt/homebrew/share/mysql" }) {
+        List<String> shareCandidates = new ArrayList<>(Arrays.asList(
+                "/usr/share/mysql", "/usr/share/mariadb", "/usr/local/share/mysql",
+                "/usr/local/share/mariadb", "/opt/homebrew/share/mariadb", "/opt/homebrew/share/mysql"));
+        if (serverParent != null) {
+            shareCandidates.add(new File(serverParent, "share").getAbsolutePath());
+        }
+        for (String scPath : shareCandidates) {
             File candidate = new File(scPath);
             if (candidate.exists() && candidate.isDirectory()) {
                 if (new File(candidate, "fill_help_tables.sql").exists()) {
@@ -458,7 +519,7 @@ public class BinaryManager {
             }
         }
         libDir.mkdirs();
-        String[] pluginCandidates = {
+        List<String> pluginCandidates = new ArrayList<>(Arrays.asList(
                 "/usr/lib/mysql/plugin",
                 "/usr/lib/mariadb/plugin",
                 "/usr/lib/aarch64-linux-gnu/mariadb19/plugin",
@@ -470,8 +531,10 @@ public class BinaryManager {
                 "/usr/lib64/mysql/plugin",
                 "/usr/lib64/mariadb/plugin",
                 "/usr/local/lib/mysql/plugin",
-                "/opt/homebrew/lib/plugin"
-        };
+                "/opt/homebrew/lib/plugin"));
+        if (serverParent != null) {
+            pluginCandidates.add(new File(new File(serverParent, "lib"), "plugin").getAbsolutePath());
+        }
         for (String pc : pluginCandidates) {
             File pcf = new File(pc);
             if (pcf.exists() && pcf.isDirectory()) {
@@ -487,6 +550,10 @@ public class BinaryManager {
     }
 
     private static boolean tryInstallSystemMariaDB(File binariesDir) {
+        String autoInstall = System.getenv("DBC_AUTO_INSTALL_MARIADB");
+        if (!"true".equalsIgnoreCase(autoInstall) && !"1".equals(autoInstall)) {
+            return false;
+        }
         if (isMac()) {
             File brew = findExecutable("brew", "/opt/homebrew/bin/brew", "/usr/local/bin/brew");
             if (brew != null) {
@@ -539,14 +606,9 @@ public class BinaryManager {
                 runPkgCmd(prefix, "apk", "add", "--no-cache", "mariadb", "mariadb-client");
             } else if (findExecutableInPath("pacman") != null) {
                 System.out.println("[BinaryManager] Running pacman to install mariadb...");
-                runPkgCmd(prefix, "pacman", "-Sy", "--noconfirm", "mariadb");
+                runPkgCmd(prefix, "pacman", "-S", "--noconfirm", "mariadb");
             } else {
                 return false;
-            }
-            try {
-                runPkgCmd(prefix, "systemctl", "stop", "mariadb");
-                runPkgCmd(prefix, "systemctl", "disable", "mariadb");
-            } catch (Exception ignored) {
             }
             return linkSystemMariaDB(binariesDir);
         } catch (Exception ignored) {

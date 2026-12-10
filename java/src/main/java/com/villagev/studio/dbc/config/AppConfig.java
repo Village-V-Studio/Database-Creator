@@ -6,7 +6,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 public class AppConfig {
     @JsonProperty("time-zone")
-    private String timeZone = "UTC";
+    private String timeZone = "local";
 
     @JsonProperty("log-level")
     private String logLevel = "warn";
@@ -34,7 +34,7 @@ public class AppConfig {
     }
 
     public void setTimeZone(String timeZone) {
-        this.timeZone = timeZone != null && !timeZone.isBlank() ? timeZone.trim() : "UTC";
+        this.timeZone = timeZone != null && !timeZone.isBlank() ? timeZone.trim() : "local";
     }
 
     public String getLogLevel() {

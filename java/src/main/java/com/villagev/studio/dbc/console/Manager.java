@@ -9,8 +9,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TimeZone;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import org.jline.reader.Candidate;
@@ -42,13 +43,12 @@ public class Manager {
         this.backupManager = backupManager;
         this.manualBackupExecutor = new ThreadPoolExecutor(1, 1,
                 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(10),
-                new ThreadPoolExecutor.DiscardPolicy());
+                new LinkedBlockingQueue<>(64),
+                new ThreadPoolExecutor.AbortPolicy());
     }
 
     public void start() {
-        try {
-            Terminal terminal = TerminalBuilder.builder().system(true).build();
+        try (Terminal terminal = TerminalBuilder.builder().system(true).build()) {
             LineReader lineReader = LineReaderBuilder.builder()
                     .terminal(terminal)
                     .completer(createCompleter())
@@ -147,8 +147,12 @@ public class Manager {
             if ("backup".equals(pendingCommand)) {
                 pendingCommand = null;
                 pendingCommandTime = null;
-                manualBackupExecutor.submit(() -> backupManager.backupAllActive(config, true));
-                System.out.println("Global backup process started in background...");
+                try {
+                    manualBackupExecutor.submit(() -> backupManager.backupAllActive(config, true));
+                    System.out.println("Global backup process started in background...");
+                } catch (RejectedExecutionException e) {
+                    System.out.println("Backup queue is full. Please wait for current backups to finish.");
+                }
                 return true;
             }
             pendingCommand = "backup";
@@ -172,12 +176,16 @@ public class Manager {
                 if (targets != null) {
                     List<String> names = resolveDbNames(targets, config);
                     if (!names.isEmpty()) {
-                        manualBackupExecutor.submit(() -> {
-                            for (String name : names) {
-                                backupManager.runBackup(name, config.getDatabases().get(name), config, true);
-                            }
-                        });
-                        System.out.println("Backup process started in background...");
+                        try {
+                            manualBackupExecutor.submit(() -> {
+                                for (String name : names) {
+                                    backupManager.runBackup(name, config.getDatabases().get(name), config, true);
+                                }
+                            });
+                            System.out.println("Backup process started in background...");
+                        } catch (RejectedExecutionException e) {
+                            System.out.println("Backup queue is full. Please wait for current backups to finish.");
+                        }
                     }
                 }
                 break;
@@ -188,11 +196,13 @@ public class Manager {
                 }
                 AppConfig newConfig = configManager.getConfig();
                 try {
-                    ZoneId zoneId = ZoneId.of(newConfig.getTimeZone());
+                    ZoneId zoneId = LogManager.resolveZoneId(newConfig.getTimeZone());
                     TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    System.out.println("[WARNING] Invalid time-zone in config.toml: '" + newConfig.getTimeZone()
+                            + "' — keeping previous timezone.");
                 }
-                LogManager.setLogLevel(newConfig.getLogLevel());
+                LogManager.updateConfig(newConfig.isLogs(), newConfig.getLogLevel());
                 LogManager.debug("Log level updated to: " + newConfig.getLogLevel().toUpperCase());
                 if (targets != null) {
                     for (String name : resolveDbNames(targets, config, newConfig)) {

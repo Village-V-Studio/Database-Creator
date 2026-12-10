@@ -1,15 +1,13 @@
 import ctypes
 import ctypes.util
-import datetime
 import hashlib
 import hmac
 import os
 import re
-import stat
+import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import zipfile
@@ -23,9 +21,16 @@ try:
 except (ImportError, OSError, Exception):
     pyzipper = None
 
+try:
+    import paramiko
+except ImportError:
+    paramiko = None
+
 from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.database_manager import DatabaseManager
+from dbc.core.log_manager import LogManager
+from dbc.core.security import create_secure_temp_file, secure_path, write_my_cnf
 
 
 # Pure-Python AES-256 S-Box and helpers as universal fallback when neither pyzipper nor libcrypto is found
@@ -48,6 +53,7 @@ _AES_SBOX = (
     0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
 )
 _RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+_STREAM_CHUNK_SIZE = 1024 * 1024
 
 
 def _aes256_expand_key(key: bytes) -> list[list[int]]:
@@ -137,38 +143,81 @@ def _load_libcrypto():
 _LIBCRYPTO = _load_libcrypto()
 
 
+class _WinZipAES256CTR:
+    """Stateful O(1)-memory WinZip AES-256 CTR stream cipher."""
+
+    def __init__(self, aes_key: bytes):
+        self._counter = 1
+        self._rem = b""
+        self._ctx = None
+        self._round_keys = None
+        if _LIBCRYPTO is not None:
+            ctx = _LIBCRYPTO.EVP_CIPHER_CTX_new()
+            if ctx:
+                if _LIBCRYPTO.EVP_EncryptInit_ex(ctx, _LIBCRYPTO.EVP_aes_256_ecb(), None, aes_key, None) == 1:
+                    _LIBCRYPTO.EVP_CIPHER_CTX_set_padding(ctx, 0)
+                    self._ctx = ctx
+                else:
+                    _LIBCRYPTO.EVP_CIPHER_CTX_free(ctx)
+        if self._ctx is None:
+            self._round_keys = _aes256_expand_key(aes_key)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self) -> None:
+        if self._ctx is not None and _LIBCRYPTO is not None:
+            _LIBCRYPTO.EVP_CIPHER_CTX_free(self._ctx)
+            self._ctx = None
+
+    def _generate_keystream_blocks(self, block_count: int) -> bytes:
+        start = self._counter
+        end = start + block_count
+        self._counter = end
+        if self._ctx is not None and _LIBCRYPTO is not None:
+            counters = b"".join(i.to_bytes(16, "little") for i in range(start, end))
+            ks_buf = ctypes.create_string_buffer(len(counters))
+            out_len = ctypes.c_int(0)
+            if _LIBCRYPTO.EVP_EncryptUpdate(self._ctx, ks_buf, ctypes.byref(out_len), counters, len(counters)) != 1:
+                raise RuntimeError("EVP_EncryptUpdate failed")
+            return ks_buf.raw[: len(counters)]
+        assert self._round_keys is not None
+        return b"".join(_aes256_encrypt_block(i.to_bytes(16, "little"), self._round_keys) for i in range(start, end))
+
+    def update(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        out_parts: list[bytes] = []
+        view = memoryview(data)
+        pos = 0
+        total = len(data)
+        while pos < total:
+            chunk = view[pos : pos + _STREAM_CHUNK_SIZE]
+            chunk_len = len(chunk)
+            if len(self._rem) >= chunk_len:
+                ks = self._rem[:chunk_len]
+                self._rem = self._rem[chunk_len:]
+            else:
+                needed = chunk_len - len(self._rem)
+                blocks_needed = (needed + 15) // 16
+                new_ks = self._generate_keystream_blocks(blocks_needed)
+                combined = self._rem + new_ks
+                ks = combined[:chunk_len]
+                self._rem = combined[chunk_len:]
+            xored = (int.from_bytes(chunk, "little") ^ int.from_bytes(ks, "little")).to_bytes(chunk_len, "little")
+            out_parts.append(xored)
+            pos += chunk_len
+        return b"".join(out_parts)
+
+
 def _winzip_aes256_ctr_crypt(data: bytes, aes_key: bytes) -> bytes:
     if not data:
         return b""
-    num_blocks = (len(data) + 15) // 16
-    if _LIBCRYPTO is not None:
-        ctx = _LIBCRYPTO.EVP_CIPHER_CTX_new()
-        if ctx:
-            try:
-                if _LIBCRYPTO.EVP_EncryptInit_ex(ctx, _LIBCRYPTO.EVP_aes_256_ecb(), None, aes_key, None) == 1:
-                    _LIBCRYPTO.EVP_CIPHER_CTX_set_padding(ctx, 0)
-                    out_parts = []
-                    chunk_blocks = 65536
-                    offset = 0
-                    for start_block in range(1, num_blocks + 1, chunk_blocks):
-                        count = min(chunk_blocks, num_blocks - start_block + 1)
-                        counters = b"".join(i.to_bytes(16, "little") for i in range(start_block, start_block + count))
-                        ks_buf = ctypes.create_string_buffer(len(counters))
-                        out_len = ctypes.c_int(0)
-                        if _LIBCRYPTO.EVP_EncryptUpdate(ctx, ks_buf, ctypes.byref(out_len), counters, len(counters)) != 1:
-                            raise RuntimeError("EVP_EncryptUpdate failed")
-                        chunk = data[offset : offset + len(counters)]
-                        ks_slice = ks_buf.raw[: len(chunk)]
-                        xored = (int.from_bytes(chunk, "little") ^ int.from_bytes(ks_slice, "little")).to_bytes(len(chunk), "little")
-                        out_parts.append(xored)
-                        offset += len(chunk)
-                    return b"".join(out_parts)
-            finally:
-                _LIBCRYPTO.EVP_CIPHER_CTX_free(ctx)
-
-    round_keys = _aes256_expand_key(aes_key)
-    ks = b"".join(_aes256_encrypt_block(i.to_bytes(16, "little"), round_keys) for i in range(1, num_blocks + 1))[: len(data)]
-    return (int.from_bytes(data, "little") ^ int.from_bytes(ks, "little")).to_bytes(len(data), "little")
+    with _WinZipAES256CTR(aes_key) as ctr:
+        return ctr.update(data)
 
 
 def create_aes256_zip(zip_path: Path | str, source_file: Path | str, password: str) -> None:
@@ -176,18 +225,16 @@ def create_aes256_zip(zip_path: Path | str, source_file: Path | str, password: s
     source_file = Path(source_file)
     if pyzipper is not None:
         with pyzipper.AESZipFile(
-            zip_path, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES
+            zip_path, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES, allowZip64=True
         ) as zf:
             zf.setpassword(password.encode("utf-8"))
             zf.setencryption(pyzipper.WZ_AES, nbits=256)
             zf.write(source_file, arcname=source_file.name)
+        secure_path(zip_path, is_dir=False)
         return
 
-    raw_data = source_file.read_bytes()
-    uncomp_size = len(raw_data)
-
-    comp_obj = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
-    compressed_data = comp_obj.compress(raw_data) + comp_obj.flush()
+    uncomp_size = source_file.stat().st_size
+    use_zip64 = uncomp_size >= 0xFF000000
 
     salt = os.urandom(16)
     dk = hashlib.pbkdf2_hmac("sha1", password.encode("utf-8"), salt, 1000, 66)
@@ -195,79 +242,155 @@ def create_aes256_zip(zip_path: Path | str, source_file: Path | str, password: s
     hmac_key = dk[32:64]
     pwd_verify = dk[64:66]
 
-    ciphertext = _winzip_aes256_ctr_crypt(compressed_data, aes_key)
-    auth_code = hmac.new(hmac_key, ciphertext, "sha1").digest()[:10]
-
-    encrypted_payload = salt + pwd_verify + ciphertext + auth_code
-    comp_size = len(encrypted_payload)
-
     now = time.localtime(source_file.stat().st_mtime)
     dos_time = (now.tm_hour << 11) | (now.tm_min << 5) | (now.tm_sec // 2)
-    dos_date = ((now.tm_year - 1980) << 9) | (now.tm_mon << 5) | now.tm_mday
+    dos_date = ((max(1980, now.tm_year) - 1980) << 9) | (now.tm_mon << 5) | now.tm_mday
 
     arcname_bytes = source_file.name.encode("utf-8")
     # WinZip AES Extra Field (0x9901): size=7, version=2 (AE-2), vendor="AE" (0x4541), strength=3 (AES-256), method=8 (DEFLATE)
     aes_extra = struct.pack("<HHHHBH", 0x9901, 7, 2, 0x4541, 3, 8)
     flags = 0x0001 | 0x0800  # bit 0 = encrypted, bit 11 = UTF-8 filename
 
-    local_header = struct.pack(
-        "<IHHHHHIIIHH",
-        0x04034B50,
-        51,
-        flags,
-        99,
-        dos_time,
-        dos_date,
-        0,
-        comp_size,
-        uncomp_size,
-        len(arcname_bytes),
-        len(aes_extra),
-    )
+    def _build_local_header(c_size: int, u_size: int) -> bytes:
+        if use_zip64:
+            z64_extra = struct.pack("<HHQQ", 0x0001, 16, u_size, c_size)
+            extra = z64_extra + aes_extra
+            c32, u32 = 0xFFFFFFFF, 0xFFFFFFFF
+        else:
+            extra = aes_extra
+            c32, u32 = c_size, u_size
+        return struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            51,
+            flags,
+            99,
+            dos_time,
+            dos_date,
+            0,
+            c32,
+            u32,
+            len(arcname_bytes),
+            len(extra),
+        )
 
-    central_dir_offset = len(local_header) + len(arcname_bytes) + len(aes_extra) + comp_size
-    central_header = struct.pack(
-        "<IHHHHHHIIIHHHHHII",
-        0x02014B50,
-        51,
-        51,
-        flags,
-        99,
-        dos_time,
-        dos_date,
-        0,
-        comp_size,
-        uncomp_size,
-        len(arcname_bytes),
-        len(aes_extra),
-        0,
-        0,
-        0,
-        0,
-        0,
-    )
-    central_dir_size = len(central_header) + len(arcname_bytes) + len(aes_extra)
-    eocd = struct.pack(
-        "<IHHHHIIH",
-        0x06054B50,
-        0,
-        0,
-        1,
-        1,
-        central_dir_size,
-        central_dir_offset,
-        0,
-    )
+    placeholder_header = _build_local_header(0, uncomp_size)
+    initial_extra = (struct.pack("<HHQQ", 0x0001, 16, uncomp_size, 0) + aes_extra) if use_zip64 else aes_extra
+
+    comp_obj = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+    hmac_obj = hmac.new(hmac_key, digestmod="sha1")
+    ciphertext_len = 0
 
     with open(zip_path, "wb") as f:
-        f.write(local_header)
+        f.write(placeholder_header)
         f.write(arcname_bytes)
-        f.write(aes_extra)
-        f.write(encrypted_payload)
+        f.write(initial_extra)
+        f.write(salt)
+        f.write(pwd_verify)
+
+        with _WinZipAES256CTR(aes_key) as ctr, open(source_file, "rb") as src_f:
+            while True:
+                chunk = src_f.read(_STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                compressed_chunk = comp_obj.compress(chunk)
+                if compressed_chunk:
+                    enc = ctr.update(compressed_chunk)
+                    hmac_obj.update(enc)
+                    f.write(enc)
+                    ciphertext_len += len(enc)
+
+            flushed = comp_obj.flush()
+            if flushed:
+                enc = ctr.update(flushed)
+                hmac_obj.update(enc)
+                f.write(enc)
+                ciphertext_len += len(enc)
+
+        auth_code = hmac_obj.digest()[:10]
+        f.write(auth_code)
+
+        comp_size = len(salt) + len(pwd_verify) + ciphertext_len + len(auth_code)
+        central_dir_offset = f.tell()
+
+        # Patch local file header + extra with final sizes
+        f.seek(0)
+        f.write(_build_local_header(comp_size, uncomp_size))
+        f.write(arcname_bytes)
+        if use_zip64:
+            f.write(struct.pack("<HHQQ", 0x0001, 16, uncomp_size, comp_size) + aes_extra)
+        else:
+            f.write(aes_extra)
+
+        f.seek(central_dir_offset)
+        if use_zip64 or comp_size >= 0xFFFFFFFF:
+            cd_extra = struct.pack("<HHQQ", 0x0001, 16, uncomp_size, comp_size) + aes_extra
+            cd_c32, cd_u32 = 0xFFFFFFFF, 0xFFFFFFFF
+        else:
+            cd_extra = aes_extra
+            cd_c32, cd_u32 = comp_size, uncomp_size
+
+        central_header = struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            51,
+            51,
+            flags,
+            99,
+            dos_time,
+            dos_date,
+            0,
+            cd_c32,
+            cd_u32,
+            len(arcname_bytes),
+            len(cd_extra),
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
         f.write(central_header)
         f.write(arcname_bytes)
-        f.write(aes_extra)
+        f.write(cd_extra)
+
+        central_dir_size = len(central_header) + len(arcname_bytes) + len(cd_extra)
+        if use_zip64 or central_dir_offset >= 0xFFFFFFFF or comp_size >= 0xFFFFFFFF:
+            z64_eocd_offset = f.tell()
+            z64_eocd = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064B50,
+                44,
+                51,
+                51,
+                0,
+                0,
+                1,
+                1,
+                central_dir_size,
+                central_dir_offset,
+            )
+            z64_locator = struct.pack("<IIQI", 0x07064B50, 0, z64_eocd_offset, 1)
+            f.write(z64_eocd)
+            f.write(z64_locator)
+            eocd_cd_offset = 0xFFFFFFFF
+        else:
+            eocd_cd_offset = central_dir_offset
+
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50,
+            0,
+            0,
+            1,
+            1,
+            min(central_dir_size, 0xFFFFFFFF),
+            eocd_cd_offset,
+            0,
+        )
         f.write(eocd)
+
+    secure_path(zip_path, is_dir=False)
 
 
 class BackupManager:
@@ -275,6 +398,7 @@ class BackupManager:
         self.db_manager = db_manager
         self.backups_dir = Path("backups")
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        secure_path(self.backups_dir, is_dir=True)
         self._locks_guard = threading.Lock()
         self._backup_locks: Dict[str, threading.Lock] = {}
 
@@ -330,21 +454,16 @@ class BackupManager:
                 )
                 return False
 
-            date_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            date_str = LogManager.now().strftime("%Y-%m-%d_%H-%M-%S")
             sql_dump = self.backups_dir / f"{name}_{date_str}.sql"
             zip_archive = self.backups_dir / f"{name}_{date_str}.zip"
             connect_host = DatabaseManager.resolve_connect_host(db_config.ip)
 
-            fd, cnf_str = tempfile.mkstemp(prefix="my_", suffix=".cnf")
-            cnf_path = Path(cnf_str)
+            cnf_path = create_secure_temp_file("dbc_dump_", ".cnf")
             try:
-                if os.name != "nt":
-                    os.chmod(cnf_path, stat.S_IRUSR | stat.S_IWUSR)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write("[client]\n")
-                    if db_config.password:
-                        escaped_pw = db_config.password.replace("\\", "\\\\").replace('"', '\\"')
-                        f.write(f'password="{escaped_pw}"\n')
+                write_my_cnf(cnf_path, db_config.password)
+                sql_dump.touch()
+                secure_path(sql_dump, is_dir=False)
 
                 env = os.environ.copy()
                 BinaryManager.configure_library_environment(env, self.db_manager.get_binaries_dir())
@@ -361,7 +480,7 @@ class BackupManager:
                             "--triggers",
                             "-h", connect_host,
                             "-P", str(db_config.port),
-                            "-u", db_config.username or "root",
+                            "-u", "root",
                             name,
                         ],
                         env=env,
@@ -383,8 +502,9 @@ class BackupManager:
                 if has_password:
                     create_aes256_zip(zip_archive, sql_dump, app_config.password)
                 else:
-                    with zipfile.ZipFile(zip_archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    with zipfile.ZipFile(zip_archive, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
                         zf.write(sql_dump, arcname=sql_dump.name)
+                    secure_path(zip_archive, is_dir=False)
             except Exception as e:
                 zip_archive.unlink(missing_ok=True)
                 print(f"Failed to archive backup for {name}: {e}", file=sys.stderr)
@@ -397,9 +517,9 @@ class BackupManager:
 
             if zip_archive.exists():
                 self._rotate_local_backups(name, db_config.max_local_backups)
-                self._upload_to_google_drive(zip_archive, app_config)
-                self._upload_to_server(zip_archive, app_config)
-                return True
+                gdrive_ok = self._upload_to_google_drive(zip_archive, app_config)
+                server_ok = self._upload_to_server(zip_archive, app_config)
+                return gdrive_ok and server_ok
             return False
 
     def _rotate_local_backups(self, db_name: str, max_backups: int) -> None:
@@ -430,16 +550,16 @@ class BackupManager:
         is_path_valid = rclone_path in ("rclone", "rclone.exe") or (p.is_absolute() and p.exists())
         return is_name_valid and is_path_valid
 
-    def _upload_to_google_drive(self, zip_archive: Path, app_config: AppConfig) -> None:
+    def _upload_to_google_drive(self, zip_archive: Path, app_config: AppConfig) -> bool:
         if app_config.backup_type.lower() not in ("google-drive", "gdrive"):
-            return
+            return True
         gd = app_config.google_drive
         if not gd.drive_token or not gd.client_id:
             print("Google Drive (Rclone) settings are incomplete. Skipping upload.")
-            return
+            return False
         if not self._validate_rclone_path(gd.rclone_path):
             print("Security Error: rclone path must be 'rclone', 'rclone.exe', or a valid absolute path.", file=sys.stderr)
-            return
+            return False
 
         print(f"Uploading {zip_archive.name} to Google Drive...")
         env = os.environ.copy()
@@ -456,23 +576,30 @@ class BackupManager:
             )
             if res.returncode == 0:
                 print("Successfully uploaded to Google Drive!")
-            else:
-                print(f"Rclone failed with exit code: {res.returncode}", file=sys.stderr)
+                return True
+            print(f"Rclone failed with exit code: {res.returncode}", file=sys.stderr)
+            return False
         except Exception as e:
             print(f"Failed to upload to Google Drive: {e}", file=sys.stderr)
+            return False
 
-    def _upload_to_server(self, zip_archive: Path, app_config: AppConfig) -> None:
+    @staticmethod
+    def _print_host_key_warning(ip: str, port: int) -> None:
+        port_flag = f"-p {port} " if port != 22 else ""
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", file=sys.stderr)
+        print("[SECURITY] SFTP Connection Rejected: Unknown Host Key!", file=sys.stderr)
+        print("To prevent MITM attacks, you must manually trust the server.", file=sys.stderr)
+        print("Please run this command on your machine:", file=sys.stderr)
+        print(f"ssh-keyscan {port_flag}{ip} >> ~/.ssh/known_hosts", file=sys.stderr)
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", file=sys.stderr)
+
+    def _upload_to_server(self, zip_archive: Path, app_config: AppConfig) -> bool:
         if app_config.backup_type.lower() != "server":
-            return
+            return True
         srv = app_config.server
         if not srv.ip or not srv.username:
             print("Server settings (IP or Username) are incomplete. Skipping SFTP upload.")
-            return
-
-        rclone_path = app_config.google_drive.rclone_path or "rclone"
-        if not self._validate_rclone_path(rclone_path):
-            print("Security Error: valid rclone executable required for SFTP upload.", file=sys.stderr)
-            return
+            return False
 
         print(f"Uploading {zip_archive.name} to remote server via SFTP...")
         known_hosts = Path.home() / ".ssh" / "known_hosts"
@@ -482,10 +609,135 @@ class BackupManager:
         remote_folder = srv.remote_folder.replace("\\", "/")
         if not remote_folder.endswith("/"):
             remote_folder += "/"
+        remote_file_path = f"{remote_folder}{zip_archive.name}"
+
+        # Tier 1: paramiko (if installed)
+        if paramiko is not None:
+            client = paramiko.SSHClient()
+            try:
+                client.load_host_keys(str(known_hosts))
+                client.set_missing_host_key_policy(paramiko.RejectPolicy())
+                client.connect(
+                    hostname=srv.ip,
+                    port=srv.port,
+                    username=srv.username,
+                    password=srv.password,
+                    timeout=10,
+                    look_for_keys=True,
+                    allow_agent=True,
+                )
+                sftp = client.open_sftp()
+                try:
+                    try:
+                        sftp.stat(remote_folder)
+                    except IOError:
+                        cur = "/" if remote_folder.startswith("/") else ""
+                        for part in remote_folder.split("/"):
+                            if not part:
+                                continue
+                            cur += f"{part}/"
+                            try:
+                                sftp.stat(cur)
+                            except IOError:
+                                try:
+                                    sftp.mkdir(cur)
+                                except IOError:
+                                    pass
+                    sftp.put(str(zip_archive.resolve()), remote_file_path)
+                    print(f"Successfully uploaded to remote server: {remote_file_path}")
+                    return True
+                finally:
+                    sftp.close()
+            except paramiko.SSHException as e:
+                msg = str(e)
+                if "not found in known_hosts" in msg or "Host key" in msg:
+                    self._print_host_key_warning(srv.ip, srv.port)
+                else:
+                    print(f"Failed to upload to remote server: {e}", file=sys.stderr)
+                return False
+            except Exception as e:
+                print(f"Failed to upload to remote server: {e}", file=sys.stderr)
+                return False
+            finally:
+                client.close()
+
+        # Tier 2: System OpenSSH sftp binary with SSH_ASKPASS (never exposes password in argv)
+        sftp_bin = shutil.which("sftp")
+        if sftp_bin is not None:
+            askpass_suffix = ".cmd" if os.name == "nt" else ".sh"
+            askpass_path = create_secure_temp_file("dbc_askpass_", askpass_suffix)
+            batch_path = create_secure_temp_file("dbc_sftp_", ".batch")
+            try:
+                if os.name == "nt":
+                    askpass_path.write_text("@echo off\r\necho %DBC_SSH_PASS%\r\n", encoding="utf-8")
+                else:
+                    askpass_path.write_text("#!/bin/sh\nprintf '%s\\n' \"$DBC_SSH_PASS\"\n", encoding="utf-8")
+                    os.chmod(askpass_path, 0o700)
+
+                def _sftp_quote(p: str) -> str:
+                    return '"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+                batch_lines: list[str] = []
+                cur = "/" if remote_folder.startswith("/") else ""
+                for part in remote_folder.split("/"):
+                    if not part:
+                        continue
+                    cur += f"{part}/"
+                    batch_lines.append(f"-mkdir {_sftp_quote(cur.rstrip('/'))}")
+                batch_lines.append(f"put {_sftp_quote(str(zip_archive.resolve()))} {_sftp_quote(remote_file_path)}")
+                batch_path.write_text("\n".join(batch_lines) + "\n", encoding="utf-8")
+
+                env = os.environ.copy()
+                env["DBC_SSH_PASS"] = srv.password
+                env["SSH_ASKPASS"] = str(askpass_path.resolve())
+                env["SSH_ASKPASS_REQUIRE"] = "force"
+                env.setdefault("DISPLAY", ":0")
+
+                cmd = [
+                    sftp_bin,
+                    "-o", "StrictHostKeyChecking=yes",
+                    "-o", f"UserKnownHostsFile={known_hosts.resolve()}",
+                    "-o", "ConnectTimeout=10",
+                    "-o", "BatchMode=no",
+                    "-P", str(srv.port),
+                    "-b", str(batch_path.resolve()),
+                    f"{srv.username}@{srv.ip}",
+                ]
+                res = subprocess.run(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    print(f"Successfully uploaded to remote server: {remote_file_path}")
+                    return True
+                err_out = (res.stderr or "") + (res.stdout or "")
+                if "Host key verification failed" in err_out:
+                    self._print_host_key_warning(srv.ip, srv.port)
+                else:
+                    print(f"SFTP upload failed (exit code {res.returncode}): {err_out.strip()}", file=sys.stderr)
+                return False
+            except Exception as e:
+                print(f"Failed to upload to remote server via sftp: {e}", file=sys.stderr)
+                return False
+            finally:
+                askpass_path.unlink(missing_ok=True)
+                batch_path.unlink(missing_ok=True)
+
+        # Tier 3: rclone fallback (obscure password via stdin, never argv)
+        rclone_path = app_config.google_drive.rclone_path or "rclone"
+        if not self._validate_rclone_path(rclone_path):
+            print("Security Error: valid sftp client or rclone executable required for SFTP upload.", file=sys.stderr)
+            return False
 
         try:
             obscured = subprocess.run(
-                [rclone_path, "obscure", srv.password],
+                [rclone_path, "obscure", "-"],
+                input=srv.password,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -507,8 +759,10 @@ class BackupManager:
                 check=False,
             )
             if res.returncode == 0:
-                print(f"Successfully uploaded to remote server: {remote_folder}{zip_archive.name}")
-            else:
-                print(f"SFTP upload failed (exit code {res.returncode}). Ensure host key is in ~/.ssh/known_hosts.", file=sys.stderr)
+                print(f"Successfully uploaded to remote server: {remote_file_path}")
+                return True
+            print(f"SFTP upload failed (exit code {res.returncode}). Ensure host key is in ~/.ssh/known_hosts.", file=sys.stderr)
+            return False
         except Exception as e:
             print(f"Failed to upload to remote server: {e}", file=sys.stderr)
+            return False

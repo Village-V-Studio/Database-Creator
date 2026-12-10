@@ -1,3 +1,4 @@
+import hashlib
 import os
 import platform
 import shutil
@@ -12,6 +13,26 @@ from pathlib import Path
 
 
 class BinaryManager:
+    PORTABLE_MARIADB_SHA256 = {
+        "mariaDB4j-db-winx64": "a941b22d68ab235c889e34918aef22a27582c8e67dc0723f5867c78d1c3e8720",
+        "mariaDB4j-db-linux64": "5c6dcab86a79b6cd6b8957ce48a66a97312150ee86fab8ae658495ab09841854",
+        "mariaDB4j-db-macos-arm64": "5628e691585552456ac4b26a2674b78c011a9638fa3e87c4c3a05b6841909b4b",
+    }
+
+    @staticmethod
+    def _verify_sha256(file_path: Path, expected_hex: str) -> bool:
+        try:
+            h = hashlib.sha256()
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest().lower() == expected_hex.lower()
+        except Exception:
+            return False
+
     @staticmethod
     def is_windows() -> bool:
         return sys.platform.startswith("win")
@@ -108,7 +129,7 @@ class BinaryManager:
         if not bin_dir.is_dir():
             return False
         ext = ".exe" if cls.is_windows() else ""
-        candidates = [f"my_print_defaults{ext}", f"mariadbd{ext}", f"mysqld{ext}"]
+        candidates = [f"mariadbd{ext}", f"mysqld{ext}", f"my_print_defaults{ext}"]
         test_exe = next((bin_dir / c for c in candidates if (bin_dir / c).exists()), None)
         if test_exe is None:
             return False
@@ -117,14 +138,16 @@ class BinaryManager:
         try:
             env = os.environ.copy()
             cls.configure_library_environment(env, binaries_dir)
-            subprocess.run(
-                [str(test_exe.resolve()), "--help"],
+            res = subprocess.run(
+                [str(test_exe.resolve()), "--version"],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
                 check=False,
             )
+            if res.returncode != 0:
+                return False
         except Exception:
             return False
 
@@ -194,6 +217,7 @@ class BinaryManager:
             return False
 
         version = "11.4.5"
+        expected_sha256 = cls.PORTABLE_MARIADB_SHA256[artifact]
         prefix = f"ch/vorburger/mariadb4j/mariadb-{version}/{os_dir}/"
         m2_jar = (
             Path.home()
@@ -211,7 +235,7 @@ class BinaryManager:
         try:
             print("[BinaryManager] Preparing portable MariaDB engine...")
             binaries_dir.mkdir(parents=True, exist_ok=True)
-            if m2_jar.is_file():
+            if m2_jar.is_file() and cls._verify_sha256(m2_jar, expected_sha256):
                 jar_path = m2_jar
                 tmp_path = None
             else:
@@ -219,22 +243,16 @@ class BinaryManager:
                 fd, tmp_str = tempfile.mkstemp(prefix="dbc_mariadb_", suffix=".jar")
                 os.close(fd)
                 tmp_path = Path(tmp_str)
-                req = urllib.request.Request(url, headers={"User-Agent": "DBC-BinaryManager/1.2"})
+                req = urllib.request.Request(url, headers={"User-Agent": "DBC-BinaryManager"})
                 with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out:
                     shutil.copyfileobj(resp, out)
+                if not cls._verify_sha256(tmp_path, expected_sha256):
+                    tmp_path.unlink(missing_ok=True)
+                    raise RuntimeError("SHA-256 checksum mismatch for downloaded MariaDB archive")
                 jar_path = tmp_path
 
             try:
-                with zipfile.ZipFile(jar_path, "r") as zf:
-                    for member in zf.infolist():
-                        if member.filename.startswith(prefix) and not member.is_dir():
-                            rel = member.filename[len(prefix) :]
-                            if not rel or ".." in Path(rel).parts:
-                                continue
-                            dest = binaries_dir / rel
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            with zf.open(member) as src_f, open(dest, "wb") as dst_f:
-                                shutil.copyfileobj(src_f, dst_f)
+                cls._extract_mariadb_archive(jar_path, prefix, binaries_dir)
             finally:
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
@@ -244,6 +262,22 @@ class BinaryManager:
         except Exception as e:
             print(f"[BinaryManager] Warning: could not prepare portable MariaDB archive: {e}", file=sys.stderr)
             return False
+
+    @staticmethod
+    def _extract_mariadb_archive(jar_path: Path, prefix: str, binaries_dir: Path) -> None:
+        base_resolved = binaries_dir.resolve()
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            for member in zf.infolist():
+                if member.filename.startswith(prefix) and not member.is_dir():
+                    rel = member.filename[len(prefix) :].lstrip("/\\")
+                    if not rel:
+                        continue
+                    dest = (base_resolved / rel).resolve()
+                    if not dest.is_relative_to(base_resolved):
+                        raise RuntimeError(f"Unsafe archive entry path: {member.filename}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member) as src_f, open(dest, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
 
     @classmethod
     def _copy_binaries_tree(cls, src_dir: Path, dst_dir: Path) -> None:
@@ -423,6 +457,8 @@ class BinaryManager:
 
     @classmethod
     def _try_install_system_mariadb(cls, binaries_dir: Path) -> bool:
+        if os.environ.get("DBC_AUTO_INSTALL_MARIADB", "").strip().lower() not in ("1", "true"):
+            return False
         if cls.is_mac():
             brew = cls._find_exe("brew", paths=["/opt/homebrew/bin", "/usr/local/bin"])
             if brew is not None:
@@ -461,12 +497,10 @@ class BinaryManager:
                 subprocess.run([*prefix, "apk", "add", "--no-cache", "mariadb", "mariadb-client"], timeout=300, check=False)
             elif shutil.which("pacman"):
                 print("[BinaryManager] Running pacman to install mariadb...")
-                subprocess.run([*prefix, "pacman", "-Sy", "--noconfirm", "mariadb"], timeout=300, check=False)
+                subprocess.run([*prefix, "pacman", "-S", "--noconfirm", "mariadb"], timeout=300, check=False)
             else:
                 return False
 
-            subprocess.run([*prefix, "systemctl", "stop", "mariadb"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            subprocess.run([*prefix, "systemctl", "disable", "mariadb"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             return cls.link_system_mariadb(binaries_dir)
         except Exception:
             return False

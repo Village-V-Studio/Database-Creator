@@ -14,11 +14,14 @@ import com.villagev.studio.dbc.config.DatabaseConfig;
 import com.villagev.studio.dbc.config.Manager;
 
 public class Scheduler {
+    private static final long RETRY_BACKOFF_MINUTES = 15L;
+
     private final Manager configManager;
     private final BackupManager backupManager;
     private final ScheduledExecutorService executorService;
     private final ExecutorService backupExecutor;
     private final Map<String, Instant> lastBackupTimes = new ConcurrentHashMap<>();
+    private final Map<String, Instant> lastAttemptTimes = new ConcurrentHashMap<>();
     private final Set<String> activeBackups = ConcurrentHashMap.newKeySet();
 
     public Scheduler(Manager configManager, BackupManager backupManager) {
@@ -67,6 +70,11 @@ public class Scheduler {
                 if (!backupManager.isDatabaseRunning(dbName))
                     continue;
 
+                Instant lastAttempt = lastAttemptTimes.get(dbName);
+                if (lastAttempt != null && Duration.between(lastAttempt, now).toMinutes() < RETRY_BACKOFF_MINUTES) {
+                    continue;
+                }
+
                 Instant lastBackup = lastBackupTimes.get(dbName);
                 if (lastBackup == null) {
                     Instant diskLastBackup = backupManager.getLatestBackupTime(dbName);
@@ -86,6 +94,7 @@ public class Scheduler {
                                     lastBackupTimes.put(dbName, Instant.now());
                                 }
                             } finally {
+                                lastAttemptTimes.put(dbName, Instant.now());
                                 activeBackups.remove(dbName);
                             }
                         });

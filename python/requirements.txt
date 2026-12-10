@@ -1,2 +1,4 @@
-pyzipper==0.4.0
-prompt_toolkit==3.0.53
+pyzipper>=0.3.6,<1.0.0
+prompt_toolkit>=3.0.36,<4.0.0
+tzdata>=2023.3; sys_platform == 'win32'
+tomli>=2.0.1; python_version < '3.11'

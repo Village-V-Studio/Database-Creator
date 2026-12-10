@@ -1,11 +1,15 @@
 import os
-import stat
-import subprocess
 import sys
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict
+
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib  # type: ignore[no-redef]
+
+from dbc.core.security import secure_path
 
 
 @dataclass
@@ -29,7 +33,7 @@ class ServerConfig:
 @dataclass
 class DatabaseConfig:
     ip: str = "127.0.0.1"
-    port: int = 3000
+    port: int = 3306
     username: str = "root"
     password: str = "password"
     auto_start: bool = False
@@ -40,7 +44,7 @@ class DatabaseConfig:
 
 @dataclass
 class AppConfig:
-    time_zone: str = "UTC"
+    time_zone: str = "local"
     log_level: str = "warn"
     logs: bool = True
     backup_type: str = "local"
@@ -50,7 +54,7 @@ class AppConfig:
     databases: Dict[str, DatabaseConfig] = field(default_factory=dict)
 
 
-DEFAULT_TOML = """time-zone = "UTC"
+DEFAULT_TOML = """time-zone = "local"
 log-level = "warn"
 logs = true
 backup-type = "local"
@@ -72,7 +76,7 @@ drive-folder = "DBC_Backups/"
 
 [database.example]
 ip = "127.0.0.1"
-port = 3000
+port = 3306
 username = "root"
 password = "password"
 auto-start = false
@@ -80,6 +84,22 @@ auto-backup = false
 backup-interval = 24
 max-local-backups = 7
 """
+
+
+def _parse_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no", ""):
+            return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
 
 
 class ConfigManager:
@@ -93,7 +113,7 @@ class ConfigManager:
         if not config_file.exists():
             self._create_default_config(config_file)
         if config_file.exists():
-            self._secure_file(config_file)
+            secure_path(config_file, is_dir=False)
 
         try:
             raw = tomllib.loads(config_file.read_text(encoding="utf-8"))
@@ -127,25 +147,25 @@ class ConfigManager:
             databases: Dict[str, DatabaseConfig] = {}
             for db_name, db_val in dbs_raw.items():
                 if isinstance(db_val, dict):
-                    db_port = int(db_val.get("port", 3000))
+                    db_port = int(db_val.get("port", 3306))
                     if not (1 <= db_port <= 65535):
-                        db_port = 3000
+                        db_port = 3306
                     db_interval = max(1, int(db_val.get("backup-interval", 24)))
                     databases[db_name] = DatabaseConfig(
                         ip=str(db_val.get("ip", "127.0.0.1")).strip() or "127.0.0.1",
                         port=db_port,
                         username=str(db_val.get("username", "root")).strip() or "root",
                         password=str(db_val.get("password", "password")),
-                        auto_start=bool(db_val.get("auto-start", False)),
-                        auto_backup=bool(db_val.get("auto-backup", False)),
+                        auto_start=_parse_bool(db_val.get("auto-start"), False),
+                        auto_backup=_parse_bool(db_val.get("auto-backup"), False),
                         backup_interval=db_interval,
                         max_local_backups=int(db_val.get("max-local-backups", 7)),
                     )
 
             self.current_config = AppConfig(
-                time_zone=str(raw.get("time-zone", "UTC")).strip() or "UTC",
+                time_zone=str(raw.get("time-zone", "local")).strip() or "local",
                 log_level=str(raw.get("log-level", "warn")).strip() or "warn",
-                logs=bool(raw.get("logs", True)),
+                logs=_parse_bool(raw.get("logs"), True),
                 backup_type=str(raw.get("backup-type", "local")).strip() or "local",
                 password=str(raw.get("password", "")),
                 google_drive=gd,
@@ -169,23 +189,10 @@ class ConfigManager:
 
     def _create_default_config(self, config_file: Path) -> None:
         try:
-            config_file.write_text(DEFAULT_TOML, encoding="utf-8")
+            fd = os.open(config_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(DEFAULT_TOML)
+            secure_path(config_file, is_dir=False)
             print(f"Generated default configuration file: {self.CONFIG_FILE_NAME}")
         except Exception as e:
             print(f"Failed to generate default configuration: {e}", file=sys.stderr)
-
-    def _secure_file(self, file_path: Path) -> None:
-        try:
-            if os.name != "nt":
-                os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
-            else:
-                username = os.environ.get("USERNAME", "")
-                if username:
-                    subprocess.run(
-                        ["icacls", str(file_path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-        except Exception:
-            print(f"Warning: Failed to set strict file permissions for {file_path.name}", file=sys.stderr)

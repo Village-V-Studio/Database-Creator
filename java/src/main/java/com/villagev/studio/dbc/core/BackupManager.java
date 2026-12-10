@@ -1,8 +1,9 @@
 package com.villagev.studio.dbc.core;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -33,6 +34,7 @@ public class BackupManager {
         if (!backupsDir.exists()) {
             backupsDir.mkdirs();
         }
+        SecurityUtils.secureDirectory(backupsDir.toPath());
     }
 
     public boolean isDatabaseRunning(String name) {
@@ -102,28 +104,18 @@ public class BackupManager {
             String connectHost = DatabaseManager.resolveConnectHost(dbConfig.getIp());
 
             try {
-                File myCnf = File.createTempFile("dbc_dump", ".cnf");
-                myCnf.setReadable(false, false);
-                myCnf.setReadable(true, true);
-                myCnf.deleteOnExit();
+                if (!sqlDump.exists()) {
+                    sqlDump.createNewFile();
+                }
+                SecurityUtils.secureFile(sqlDump.toPath());
+
+                Path myCnf = SecurityUtils.createSecureTempFile("dbc_dump_", ".cnf");
                 try {
-                    try (FileOutputStream fos = new FileOutputStream(myCnf)) {
-                        fos.write("[client]\n".getBytes(StandardCharsets.UTF_8));
-                        if (dbConfig.getPassword() != null && dbConfig.getPassword().length > 0) {
-                            fos.write("password=\"".getBytes(StandardCharsets.UTF_8));
-                            String escapedPw = new String(dbConfig.getPassword())
-                                    .replace("\\", "\\\\")
-                                    .replace("\"", "\\\"");
-                            byte[] pwBytes = escapedPw.getBytes(StandardCharsets.UTF_8);
-                            fos.write(pwBytes);
-                            fos.write("\"\n".getBytes(StandardCharsets.UTF_8));
-                            Arrays.fill(pwBytes, (byte) 0);
-                        }
-                    }
+                    SecurityUtils.writeMyCnf(myCnf, dbConfig.getPassword());
 
                     ProcessBuilder pb = new ProcessBuilder(
                             mysqldumpExe.getAbsolutePath(),
-                            "--defaults-file=" + myCnf.getAbsolutePath(),
+                            "--defaults-file=" + myCnf.toAbsolutePath(),
                             "--protocol=tcp",
                             "--single-transaction",
                             "--quick",
@@ -132,7 +124,7 @@ public class BackupManager {
                             "--triggers",
                             "-h", connectHost,
                             "-P", String.valueOf(dbConfig.getPort()),
-                            "-u", dbConfig.getUsername().isEmpty() ? "root" : dbConfig.getUsername(),
+                            "-u", "root",
                             name);
                     BinaryManager.configureLibraryEnvironment(pb.environment(), dbManager.getBinariesDir());
                     pb.redirectOutput(sqlDump);
@@ -147,7 +139,7 @@ public class BackupManager {
                         throw new RuntimeException("mysqldump failed with exit code " + process.exitValue());
                     }
                 } finally {
-                    myCnf.delete();
+                    Files.deleteIfExists(myCnf);
                 }
 
                 boolean hasPassword = appConfig.getPassword() != null && appConfig.getPassword().length > 0;
@@ -162,6 +154,7 @@ public class BackupManager {
                             : new ZipFile(zipArchive)) {
                         zipFile.addFile(sqlDump, zipParameters);
                     }
+                    SecurityUtils.secureFile(zipArchive.toPath());
                 } catch (Exception zipEx) {
                     if (zipArchive.exists()) {
                         zipArchive.delete();
@@ -181,9 +174,9 @@ public class BackupManager {
 
             if (zipArchive.exists()) {
                 rotateLocalBackups(name, dbConfig.getMaxLocalBackups());
-                uploadToGoogleDrive(zipArchive, appConfig);
-                uploadToServer(zipArchive, appConfig);
-                return true;
+                boolean gdriveOk = uploadToGoogleDrive(zipArchive, appConfig);
+                boolean serverOk = uploadToServer(zipArchive, appConfig);
+                return gdriveOk && serverOk;
             }
             return false;
         }
@@ -215,15 +208,15 @@ public class BackupManager {
         }
     }
 
-    private void uploadToGoogleDrive(File zipArchive, AppConfig appConfig) {
+    private boolean uploadToGoogleDrive(File zipArchive, AppConfig appConfig) {
         if (!"google-drive".equalsIgnoreCase(appConfig.getBackupType())
                 && !"gdrive".equalsIgnoreCase(appConfig.getBackupType())) {
-            return;
+            return true;
         }
         if (appConfig.getGoogleDrive().getDriveToken().isEmpty()
                 || appConfig.getGoogleDrive().getClientId().isEmpty()) {
             System.out.println("Google Drive (Rclone) settings are incomplete. Skipping upload.");
-            return;
+            return false;
         }
         String rclonePath = appConfig.getGoogleDrive().getRclonePath();
         File rcloneFile = new File(rclonePath);
@@ -233,7 +226,7 @@ public class BackupManager {
         if (!isNameValid || !isPathValid) {
             System.err.println(
                     "Security Error: rclone path must be 'rclone', 'rclone.exe', or a valid absolute path. Upload aborted.");
-            return;
+            return false;
         }
         System.out.println("Uploading " + zipArchive.getName() + " to Google Drive...");
         try {
@@ -255,21 +248,23 @@ public class BackupManager {
             int exitCode = process.exitValue();
             if (exitCode == 0) {
                 System.out.println("Successfully uploaded to Google Drive!");
-            } else {
-                System.err.println("Rclone failed with exit code: " + exitCode);
+                return true;
             }
+            System.err.println("Rclone failed with exit code: " + exitCode);
+            return false;
         } catch (Exception e) {
             System.err.println("Failed to upload to Google Drive: " + e.getMessage());
+            return false;
         }
     }
 
-    private void uploadToServer(File zipArchive, AppConfig appConfig) {
+    private boolean uploadToServer(File zipArchive, AppConfig appConfig) {
         if (!"server".equalsIgnoreCase(appConfig.getBackupType())) {
-            return;
+            return true;
         }
         if (appConfig.getServer().getIp().isEmpty() || appConfig.getServer().getUsername().isEmpty()) {
             System.out.println("Server settings (IP or Username) are incomplete. Skipping SFTP upload.");
-            return;
+            return false;
         }
         System.out.println("Uploading " + zipArchive.getName() + " to remote server via SFTP...");
         JSch jsch = new JSch();
@@ -310,6 +305,7 @@ public class BackupManager {
             String remoteFilePath = remoteFolder + zipArchive.getName();
             sftpChannel.put(zipArchive.getAbsolutePath(), remoteFilePath);
             System.out.println("Successfully uploaded to remote server: " + remoteFilePath);
+            return true;
         } catch (com.jcraft.jsch.JSchException e) {
             if (e.getMessage() != null && e.getMessage().contains("reject HostKey")) {
                 int port = appConfig.getServer().getPort();
@@ -323,8 +319,10 @@ public class BackupManager {
             } else {
                 System.err.println("Failed to upload to remote server: " + e.getMessage());
             }
+            return false;
         } catch (Exception e) {
             System.err.println("Failed to upload to remote server: " + e.getMessage());
+            return false;
         } finally {
             if (sftpChannel != null) {
                 sftpChannel.disconnect();
@@ -336,6 +334,15 @@ public class BackupManager {
     }
 
     private void createRemoteDirsRecursively(ChannelSftp sftp, String remotePath) throws SftpException {
+        try {
+            sftp.stat(remotePath);
+            return;
+        } catch (SftpException e) {
+            if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) {
+                throw e;
+            }
+        }
+
         String[] folders = remotePath.split("/");
         StringBuilder currentPath = new StringBuilder(remotePath.startsWith("/") ? "/" : "");
         for (String folder : folders) {
@@ -349,7 +356,7 @@ public class BackupManager {
                 if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) {
                     System.out.println("Remote folder does not exist, creating: " + pathStr);
                     sftp.mkdir(pathStr);
-                } else {
+                } else if (e.id != ChannelSftp.SSH_FX_PERMISSION_DENIED) {
                     throw e;
                 }
             }

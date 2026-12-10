@@ -11,19 +11,42 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.Map;
 import org.jline.reader.LineReader;
 
 public class LogManager {
     private static final File LOG_DIR = new File("logs");
     private static final File LATEST_LOG = new File(LOG_DIR, "latest.log");
+    private static final ZoneId INITIAL_SYSTEM_ZONE = ZoneId.systemDefault();
     private static final Object LOG_LOCK = new Object();
+    private static final Map<String, Integer> LEVEL_WEIGHTS = Map.of(
+            "debug", 10,
+            "info", 20,
+            "warn", 30,
+            "warning", 30,
+            "error", 40);
+
     private static volatile LineReader activeLineReader;
     private static volatile Thread mainThread;
     private static FileOutputStream activeFileOut;
+    private static PrintStream originalOut;
+    private static PrintStream originalErr;
+    private static DualOutputStream dualOutStream;
+    private static DualOutputStream dualErrStream;
     private static volatile String currentLogLevel = "warn";
     private static volatile LocalDate currentLogDate;
     private static volatile boolean logsEnabled = false;
+
+    public static ZoneId resolveZoneId(String configuredTimeZone) {
+        if (configuredTimeZone == null || configuredTimeZone.isBlank()
+                || configuredTimeZone.trim().equalsIgnoreCase("local")) {
+            return INITIAL_SYSTEM_ZONE;
+        }
+        return ZoneId.of(configuredTimeZone.trim());
+    }
 
     public static void setLineReader(LineReader reader) {
         activeLineReader = reader;
@@ -31,18 +54,40 @@ public class LogManager {
 
     public static void setLogLevel(String level) {
         if (level != null && !level.isBlank()) {
-            currentLogLevel = level.trim().toLowerCase();
+            currentLogLevel = level.trim().toLowerCase(Locale.ROOT);
             System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", currentLogLevel);
         }
     }
 
+    private static int currentWeight() {
+        return LEVEL_WEIGHTS.getOrDefault(currentLogLevel, 30);
+    }
+
     public static boolean isDebug() {
-        return "debug".equals(currentLogLevel);
+        return currentWeight() <= 10;
     }
 
     public static void debug(String message) {
-        if (isDebug()) {
+        if (currentWeight() <= 10) {
             System.out.println("[DEBUG] " + message);
+        }
+    }
+
+    public static void info(String message) {
+        if (currentWeight() <= 20) {
+            System.out.println("[INFO] " + message);
+        }
+    }
+
+    public static void warn(String message) {
+        if (currentWeight() <= 30) {
+            System.out.println("[WARN] " + message);
+        }
+    }
+
+    public static void error(String message) {
+        if (currentWeight() <= 40) {
+            System.err.println("[ERROR] " + message);
         }
     }
 
@@ -62,39 +107,99 @@ public class LogManager {
     public static void init(boolean enableLogs, String logLevel) {
         mainThread = Thread.currentThread();
         setLogLevel(logLevel);
-        logsEnabled = enableLogs;
-        if (!enableLogs) {
-            return;
-        }
-        if (!LOG_DIR.exists()) {
-            LOG_DIR.mkdirs();
-        }
         synchronized (LOG_LOCK) {
-            rotateIfNewDay();
-            try {
-                currentLogDate = LocalDate.now();
-                activeFileOut = new FileOutputStream(LATEST_LOG, true);
-                if (LATEST_LOG.exists() && LATEST_LOG.length() > 0) {
-                    String separator = "\n============================================================\n" +
-                            "  NEW SESSION STARTED AT: "
-                            + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) + "\n" +
-                            "============================================================\n";
-                    activeFileOut.write(separator.getBytes(StandardCharsets.UTF_8));
-                }
-                PrintStream consoleOut = System.out;
-                PrintStream consoleErr = System.err;
-                OutputStream dualOut = new DualOutputStream(consoleOut);
-                System.setOut(new PrintStream(dualOut, true, StandardCharsets.UTF_8));
-                OutputStream dualErr = new DualOutputStream(consoleErr);
-                System.setErr(new PrintStream(dualErr, true, StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                System.err.println("Failed to initialize file logger: " + e.getMessage());
+            logsEnabled = enableLogs;
+            if (!enableLogs) {
+                return;
             }
+            enableFileLoggingLocked();
         }
     }
 
     public static void init(boolean enableLogs) {
         init(enableLogs, "warn");
+    }
+
+    public static void updateConfig(boolean enableLogs, String logLevel) {
+        setLogLevel(logLevel);
+        synchronized (LOG_LOCK) {
+            logsEnabled = enableLogs;
+            if (enableLogs) {
+                if (activeFileOut == null) {
+                    enableFileLoggingLocked();
+                }
+            } else {
+                closeFileAndRestoreStreamsLocked();
+            }
+        }
+    }
+
+    public static void close() {
+        synchronized (LOG_LOCK) {
+            logsEnabled = false;
+            closeFileAndRestoreStreamsLocked();
+        }
+    }
+
+    private static void enableFileLoggingLocked() {
+        if (activeFileOut != null) {
+            return;
+        }
+        if (!LOG_DIR.exists()) {
+            LOG_DIR.mkdirs();
+        }
+        SecurityUtils.secureDirectory(LOG_DIR.toPath());
+        rotateIfNewDay();
+        try {
+            currentLogDate = LocalDate.now();
+            boolean hadContent = LATEST_LOG.exists() && LATEST_LOG.length() > 0;
+            activeFileOut = new FileOutputStream(LATEST_LOG, true);
+            SecurityUtils.secureFile(LATEST_LOG.toPath());
+            if (hadContent) {
+                String separator = "\n============================================================\n" +
+                        "  NEW SESSION STARTED AT: "
+                        + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) + "\n" +
+                        "============================================================\n";
+                activeFileOut.write(separator.getBytes(StandardCharsets.UTF_8));
+            }
+            if (originalOut == null) {
+                originalOut = System.out;
+            }
+            if (originalErr == null) {
+                originalErr = System.err;
+            }
+            dualOutStream = new DualOutputStream(originalOut);
+            System.setOut(new PrintStream(dualOutStream, true, StandardCharsets.UTF_8));
+            dualErrStream = new DualOutputStream(originalErr);
+            System.setErr(new PrintStream(dualErrStream, true, StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            System.err.println("Failed to initialize file logger: " + e.getMessage());
+        }
+    }
+
+    private static void closeFileAndRestoreStreamsLocked() {
+        if (dualOutStream != null) {
+            dualOutStream.clearCurrentThreadLocals();
+        }
+        if (dualErrStream != null) {
+            dualErrStream.clearCurrentThreadLocals();
+        }
+        if (originalOut != null) {
+            System.setOut(originalOut);
+        }
+        if (originalErr != null) {
+            System.setErr(originalErr);
+        }
+        dualOutStream = null;
+        dualErrStream = null;
+        if (activeFileOut != null) {
+            try {
+                activeFileOut.flush();
+                activeFileOut.close();
+            } catch (Exception ignored) {
+            }
+            activeFileOut = null;
+        }
     }
 
     private static void ensureDailyRotationLocked() {
@@ -113,6 +218,7 @@ public class LogManager {
             try {
                 currentLogDate = today;
                 activeFileOut = new FileOutputStream(LATEST_LOG, true);
+                SecurityUtils.secureFile(LATEST_LOG.toPath());
             } catch (Exception ignored) {
             }
         }
@@ -146,12 +252,14 @@ public class LogManager {
                 counter++;
             }
             Files.move(LATEST_LOG.toPath(), archiveLog.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            SecurityUtils.secureFile(archiveLog.toPath());
         } catch (Exception e) {
             System.err.println("Failed to rotate logs: " + e.getMessage());
         }
     }
 
     private static class DualOutputStream extends OutputStream {
+        private static final int MAX_LINE_BUFFER_CAPACITY = 8192;
         private final OutputStream consoleOut;
         private final ThreadLocal<ByteArrayOutputStream> threadBuffer = ThreadLocal
                 .withInitial(ByteArrayOutputStream::new);
@@ -161,9 +269,22 @@ public class LogManager {
             this.consoleOut = consoleOut;
         }
 
+        public void clearCurrentThreadLocals() {
+            threadBuffer.remove();
+            bypassing.remove();
+        }
+
+        private static void resetOrShrinkBuffer(ThreadLocal<ByteArrayOutputStream> tl, ByteArrayOutputStream buf) {
+            if (buf.size() > MAX_LINE_BUFFER_CAPACITY) {
+                tl.remove();
+            } else {
+                buf.reset();
+            }
+        }
+
         @Override
         public void write(int b) throws IOException {
-            if (bypassing.get()) {
+            if (Boolean.TRUE.equals(bypassing.get())) {
                 synchronized (LOG_LOCK) {
                     consoleOut.write(b);
                 }
@@ -182,7 +303,7 @@ public class LogManager {
                     ensureDailyRotationLocked();
                     if (pending.size() > 0) {
                         byte[] pendingBytes = pending.toByteArray();
-                        pending.reset();
+                        resetOrShrinkBuffer(threadBuffer, pending);
                         if (activeFileOut != null) {
                             activeFileOut.write(pendingBytes);
                         }
@@ -198,7 +319,7 @@ public class LogManager {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (bypassing.get()) {
+            if (Boolean.TRUE.equals(bypassing.get())) {
                 synchronized (LOG_LOCK) {
                     consoleOut.write(b, off, len);
                 }
@@ -215,7 +336,7 @@ public class LogManager {
                     ensureDailyRotationLocked();
                     if (pending.size() > 0) {
                         byte[] pendingBytes = pending.toByteArray();
-                        pending.reset();
+                        resetOrShrinkBuffer(threadBuffer, pending);
                         if (activeFileOut != null) {
                             activeFileOut.write(pendingBytes);
                         }
@@ -232,7 +353,7 @@ public class LogManager {
         private void flushLine(LineReader reader) throws IOException {
             ByteArrayOutputStream buffer = threadBuffer.get();
             String line = buffer.toString(StandardCharsets.UTF_8);
-            buffer.reset();
+            resetOrShrinkBuffer(threadBuffer, buffer);
             synchronized (LOG_LOCK) {
                 ensureDailyRotationLocked();
                 if (activeFileOut != null) {
