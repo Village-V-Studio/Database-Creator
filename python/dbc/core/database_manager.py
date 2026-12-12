@@ -15,10 +15,8 @@ from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.log_manager import LogManager
 from dbc.core.security import (
-    create_secure_temp_file,
     escape_sql_literal,
     mariadb_client_auth,
-    mysql_native_password_hash,
     resolve_unix_socket_path,
     secure_path,
 )
@@ -373,9 +371,8 @@ class DatabaseManager:
                 raise RuntimeError(f"SQL exited with code {res.returncode}")
 
     @staticmethod
-    def _write_init_sql_file(db_name: str, safe_user: str, password: str, clean_bind_ip: str) -> Path:
-        init_sql = create_secure_temp_file("dbc_init_", ".sql")
-        auth_hash = mysql_native_password_hash(password)
+    def _build_bootstrap_sql(db_name: str, safe_user: str, password: str, clean_bind_ip: str) -> str:
+        safe_pass = escape_sql_literal(password or "")
         sys_user = getpass.getuser()
         try:
             local_hostname = socket.gethostname()
@@ -383,7 +380,9 @@ class DatabaseManager:
             local_hostname = ""
         grant_host = "%" if clean_bind_ip in ("0.0.0.0", "%", "::") else clean_bind_ip
 
+        # First statement must flush privileges to exit --bootstrap skip-grant-tables mode.
         lines: list[str] = [
+            "FLUSH PRIVILEGES;",
             f"CREATE DATABASE IF NOT EXISTS `{db_name}`;",
             "DROP USER IF EXISTS ''@'localhost';",
             "DROP USER IF EXISTS ''@'%';",
@@ -405,14 +404,14 @@ class DatabaseManager:
             root_hosts.append(clean_bind_ip)
         for h in root_hosts:
             eh = escape_sql_literal(h)
-            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
-            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
             lines.append(f"GRANT ALL PRIVILEGES ON *.* TO 'root'@'{eh}' WITH GRANT OPTION;")
 
         if safe_user.lower() == "root":
             if grant_host == "%":
-                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
-                lines.append(f"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
+                lines.append(f"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
                 lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO 'root'@'%';")
         else:
             app_hosts: list[str] = []
@@ -421,13 +420,48 @@ class DatabaseManager:
                     app_hosts.append(h)
             for h in app_hosts:
                 eh = escape_sql_literal(h)
-                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
-                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
                 lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{safe_user}'@'{eh}';")
 
         lines.append("FLUSH PRIVILEGES;")
-        init_sql.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return init_sql
+        return "\n".join(lines) + "\n"
+
+    def _apply_bootstrap_sql(
+        self,
+        data_dir: Path,
+        mysqld: Path,
+        db_name: str,
+        safe_user: str,
+        password: str,
+        clean_bind_ip: str,
+    ) -> None:
+        sql = self._build_bootstrap_sql(db_name, safe_user, password, clean_bind_ip)
+        cmd = [
+            str(mysqld.resolve()),
+            "--no-defaults",
+            f"--basedir={self.binaries_dir.resolve()}",
+            f"--datadir={data_dir.resolve()}",
+            "--bootstrap",
+        ]
+        env = os.environ.copy()
+        BinaryManager.configure_library_environment(env, self.binaries_dir)
+        res = subprocess.run(
+            cmd,
+            cwd=str(self.binaries_dir.resolve()),
+            env=env,
+            input=sql,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            details = (res.stderr or res.stdout or "").strip()
+            msg = f"MariaDB bootstrap failed (exit {res.returncode}) for {db_name}"
+            if details:
+                msg += f": {details}"
+            raise RuntimeError(msg)
 
     def _prepare_error_log(self, data_dir: Path) -> Path:
         err_log_path = data_dir / "mariadb_error.log"
@@ -533,67 +567,64 @@ class DatabaseManager:
                 if not mysqld.exists():
                     raise FileNotFoundError(f"Could not find mariadbd or mysqld in {self.binaries_dir / 'bin'}")
 
+                self._apply_bootstrap_sql(data_dir, mysqld, name, safe_user, config.password, clean_bind_ip)
+
                 pid_file = data_dir / "mysql.pid"
                 err_log_path = self._prepare_error_log(data_dir)
                 log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
 
-                init_sql = self._write_init_sql_file(name, safe_user, config.password, clean_bind_ip)
+                cmd = [
+                    str(mysqld.resolve()),
+                    "--no-defaults",
+                    f"--basedir={self.binaries_dir.resolve()}",
+                    f"--datadir={data_dir.resolve()}",
+                    f"--port={config.port}",
+                    f"--pid-file={pid_file.resolve()}",
+                    "--max_allowed_packet=64M",
+                    "--max-connect-errors=1000000",
+                    "--console",
+                ]
+                if not BinaryManager.is_windows():
+                    socket_file = resolve_unix_socket_path(config.port, name)
+                    cmd.append(f"--socket={socket_file}")
+
+                if clean_bind_ip != "%":
+                    cmd.append(f"--bind-address={clean_bind_ip}")
+
+                LogManager.debug(f"Launching MariaDB daemon for '{name}' at {data_dir.resolve()}")
+                env = os.environ.copy()
+                BinaryManager.configure_library_environment(env, self.binaries_dir)
+                err_log_file = open(err_log_path, "a", encoding="utf-8")
                 try:
-                    cmd = [
-                        str(mysqld.resolve()),
-                        "--no-defaults",
-                        f"--basedir={self.binaries_dir.resolve()}",
-                        f"--datadir={data_dir.resolve()}",
-                        f"--port={config.port}",
-                        f"--pid-file={pid_file.resolve()}",
-                        f"--init-file={init_sql.resolve()}",
-                        "--max_allowed_packet=64M",
-                        "--max-connect-errors=1000000",
-                        "--console",
-                    ]
-                    if not BinaryManager.is_windows():
-                        socket_file = resolve_unix_socket_path(config.port, name)
-                        cmd.append(f"--socket={socket_file}")
-
-                    if clean_bind_ip != "%":
-                        cmd.append(f"--bind-address={clean_bind_ip}")
-
-                    LogManager.debug(f"Launching MariaDB daemon for '{name}' at {data_dir.resolve()}")
-                    env = os.environ.copy()
-                    BinaryManager.configure_library_environment(env, self.binaries_dir)
-                    err_log_file = open(err_log_path, "a", encoding="utf-8")
-                    try:
-                        proc = subprocess.Popen(
-                            cmd,
-                            cwd=str(self.binaries_dir.resolve()),
-                            env=env,
-                            stdout=err_log_file,
-                            stderr=subprocess.STDOUT,
-                        )
-                    finally:
-                        err_log_file.close()
-
-                    started = False
-                    for _ in range(60):
-                        if proc.poll() is not None:
-                            break
-                        if self._check_database_responsive_once(config) and proc.poll() is None:
-                            started = True
-                            break
-                        time.sleep(0.5)
-
-                    if not started:
-                        proc.kill()
-                        details = self._read_tail_from_offset(err_log_path, log_offset)
-                        raise RuntimeError(f"Database process for {name} failed to start on port {config.port}{details}")
-
-                    with self._map_lock:
-                        self.active_processes[name] = proc
-                        self.active_configs[name] = config
-                    print(f"Database {name} successfully started!")
-                    return True
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(self.binaries_dir.resolve()),
+                        env=env,
+                        stdout=err_log_file,
+                        stderr=subprocess.STDOUT,
+                    )
                 finally:
-                    init_sql.unlink(missing_ok=True)
+                    err_log_file.close()
+
+                started = False
+                for _ in range(60):
+                    if proc.poll() is not None:
+                        break
+                    if self._check_database_responsive_once(config) and proc.poll() is None:
+                        started = True
+                        break
+                    time.sleep(0.5)
+
+                if not started:
+                    proc.kill()
+                    details = self._read_tail_from_offset(err_log_path, log_offset)
+                    raise RuntimeError(f"Database process for {name} failed to start on port {config.port}{details}")
+
+                with self._map_lock:
+                    self.active_processes[name] = proc
+                    self.active_configs[name] = config
+                print(f"Database {name} successfully started!")
+                return True
             except Exception as e:
                 print(f"Failed to start database {name}: {e}", file=sys.stderr)
                 return False

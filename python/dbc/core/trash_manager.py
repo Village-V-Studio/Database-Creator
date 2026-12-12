@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from dbc.config.manager import DatabaseConfig, format_database_toml
+from dbc.config.manager import DatabaseConfig, format_database_archive_toml
 from dbc.core.log_manager import LogManager
 from dbc.core.security import secure_path
 
@@ -81,7 +81,7 @@ class TrashManager:
 
         if old_config is not None:
             cfg_backup = dest_dir / self.CONFIG_BACKUP_NAME
-            cfg_backup.write_text(format_database_toml(db_name, old_config), encoding="utf-8")
+            cfg_backup.write_text(format_database_archive_toml(db_name, old_config), encoding="utf-8")
             secure_path(cfg_backup, is_dir=False)
 
         return DeleteResult(DeleteOutcome.MOVED_TO_TRASH, dest_dir)

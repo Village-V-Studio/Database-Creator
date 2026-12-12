@@ -14,9 +14,6 @@ import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Set;
@@ -159,32 +156,6 @@ public final class SecurityUtils {
                 case '\0' -> out.append("\\0");
                 default -> out.append(c);
             }
-        }
-    }
-
-    public static String mysqlNativePasswordHash(char[] password) {
-        if (password == null || password.length == 0) {
-            return "";
-        }
-        java.nio.CharBuffer cb = java.nio.CharBuffer.wrap(password);
-        java.nio.ByteBuffer bb = StandardCharsets.UTF_8.encode(cb);
-        byte[] pwBytes = new byte[bb.remaining()];
-        bb.get(pwBytes);
-        try {
-            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            byte[] stage1 = sha1.digest(pwBytes);
-            sha1.reset();
-            byte[] stage2 = sha1.digest(stage1);
-            StringBuilder hex = new StringBuilder(41);
-            hex.append('*');
-            for (byte b : stage2) {
-                hex.append(String.format("%02X", b & 0xFF));
-            }
-            return hex.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-1 unavailable", e);
-        } finally {
-            Arrays.fill(pwBytes, (byte) 0);
         }
     }
 

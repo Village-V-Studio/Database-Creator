@@ -90,9 +90,12 @@ public class DbcSecurityAndIntegrationTest {
         SecurityUtils.appendSqlEscaped(sql, "x'y\\z\n1\r2\0".toCharArray());
         assertEquals("x''y\\\\z\\n1\\r2\\0", sql.toString());
 
-        assertEquals("*6C8989366EAF75BB670AD8EA7A7FC1176A95CEF4",
-                SecurityUtils.mysqlNativePasswordHash("mypass".toCharArray()));
-        assertEquals("", SecurityUtils.mysqlNativePasswordHash(new char[0]));
+        StringBuilder bootstrapSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(bootstrapSql, "mydb", "app_u", "Sec'ret\\1".toCharArray(), "127.0.0.1");
+        String bootstrapText = bootstrapSql.toString();
+        assertTrue(bootstrapText.startsWith("FLUSH PRIVILEGES;\n"));
+        assertTrue(bootstrapText.contains("IDENTIFIED BY 'Sec''ret\\\\1';\n"));
+        assertFalse(bootstrapText.contains("IDENTIFIED VIA mysql_native_password"));
     }
 
     @Test

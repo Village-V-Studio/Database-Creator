@@ -1,9 +1,11 @@
 package com.villagev.studio.dbc.core;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -445,10 +447,9 @@ public class DatabaseManager {
         }
     }
 
-    private Path writeInitSqlFile(String dbName, String safeUser, char[] password, String cleanBindIp)
+    static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp)
             throws IOException {
-        Path initSql = SecurityUtils.createSecureTempFile("dbc_init_", ".sql");
-        String authHash = SecurityUtils.mysqlNativePasswordHash(password);
+        char[] safePassword = (password != null) ? password : new char[0];
         String sysUser = System.getProperty("user.name", "root");
         String localHostname = "";
         try {
@@ -459,98 +460,150 @@ public class DatabaseManager {
                 ? "%"
                 : cleanBindIp;
 
-        try (BufferedWriter w = Files.newBufferedWriter(initSql, StandardCharsets.UTF_8)) {
-            w.write("CREATE DATABASE IF NOT EXISTS `");
-            w.write(dbName);
-            w.write("`;\n");
+        // First statement must flush privileges to exit --bootstrap skip-grant-tables mode.
+        out.append("FLUSH PRIVILEGES;\n");
+        out.append("CREATE DATABASE IF NOT EXISTS `");
+        out.append(dbName);
+        out.append("`;\n");
 
-            w.write("DROP USER IF EXISTS ''@'localhost';\n");
-            w.write("DROP USER IF EXISTS ''@'%';\n");
-            if (!localHostname.isBlank()) {
-                w.write("DROP USER IF EXISTS ''@'");
-                SecurityUtils.appendSqlEscaped(w, localHostname.toCharArray());
-                w.write("';\n");
-            }
-            w.write("DELETE FROM mysql.global_priv WHERE User='';\n");
-            if (!localHostname.isBlank()
-                    && !localHostname.equals("localhost")
-                    && !localHostname.equals("127.0.0.1")
-                    && !localHostname.equals("::1")) {
-                w.write("DROP USER IF EXISTS 'root'@'");
-                SecurityUtils.appendSqlEscaped(w, localHostname.toCharArray());
-                w.write("';\n");
-            }
-            w.write("DELETE FROM mysql.global_priv WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');\n");
-            if (!sysUser.equalsIgnoreCase("root") && !sysUser.equalsIgnoreCase(safeUser)) {
-                w.write("DROP USER IF EXISTS '");
-                SecurityUtils.appendSqlEscaped(w, sysUser.toCharArray());
-                w.write("'@'localhost';\n");
-                w.write("DELETE FROM mysql.global_priv WHERE User='");
-                SecurityUtils.appendSqlEscaped(w, sysUser.toCharArray());
-                w.write("';\n");
-            }
-            w.write("FLUSH PRIVILEGES;\n");
-
-            Set<String> rootAdminHosts = new LinkedHashSet<>();
-            rootAdminHosts.add("localhost");
-            rootAdminHosts.add("127.0.0.1");
-            rootAdminHosts.add("::1");
-            if (!cleanBindIp.equals("0.0.0.0") && !cleanBindIp.equals("%") && !cleanBindIp.equals("::")) {
-                rootAdminHosts.add(cleanBindIp);
-            }
-            for (String h : rootAdminHosts) {
-                writeUserCredentials(w, "root", h, authHash);
-                w.write("GRANT ALL PRIVILEGES ON *.* TO 'root'@'");
-                SecurityUtils.appendSqlEscaped(w, h.toCharArray());
-                w.write("' WITH GRANT OPTION;\n");
-            }
-
-            if (safeUser.equalsIgnoreCase("root")) {
-                if (grantHost.equals("%")) {
-                    writeUserCredentials(w, "root", "%", authHash);
-                    w.write("GRANT ALL PRIVILEGES ON `");
-                    w.write(dbName);
-                    w.write("`.* TO 'root'@'%';\n");
-                }
-            } else {
-                Set<String> appHosts = new LinkedHashSet<>();
-                appHosts.add(grantHost);
-                appHosts.add("127.0.0.1");
-                appHosts.add("localhost");
-                appHosts.add("::1");
-                for (String h : appHosts) {
-                    writeUserCredentials(w, safeUser, h, authHash);
-                    w.write("GRANT ALL PRIVILEGES ON `");
-                    w.write(dbName);
-                    w.write("`.* TO '");
-                    w.write(safeUser);
-                    w.write("'@'");
-                    SecurityUtils.appendSqlEscaped(w, h.toCharArray());
-                    w.write("';\n");
-                }
-            }
-            w.write("FLUSH PRIVILEGES;\n");
+        out.append("DROP USER IF EXISTS ''@'localhost';\n");
+        out.append("DROP USER IF EXISTS ''@'%';\n");
+        if (!localHostname.isBlank()) {
+            out.append("DROP USER IF EXISTS ''@'");
+            SecurityUtils.appendSqlEscaped(out, localHostname.toCharArray());
+            out.append("';\n");
         }
-        return initSql;
+        out.append("DELETE FROM mysql.global_priv WHERE User='';\n");
+        if (!localHostname.isBlank()
+                && !localHostname.equals("localhost")
+                && !localHostname.equals("127.0.0.1")
+                && !localHostname.equals("::1")) {
+            out.append("DROP USER IF EXISTS 'root'@'");
+            SecurityUtils.appendSqlEscaped(out, localHostname.toCharArray());
+            out.append("';\n");
+        }
+        out.append("DELETE FROM mysql.global_priv WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');\n");
+        if (!sysUser.equalsIgnoreCase("root") && !sysUser.equalsIgnoreCase(safeUser)) {
+            out.append("DROP USER IF EXISTS '");
+            SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
+            out.append("'@'localhost';\n");
+            out.append("DELETE FROM mysql.global_priv WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
+            out.append("';\n");
+        }
+        out.append("FLUSH PRIVILEGES;\n");
+
+        Set<String> rootAdminHosts = new LinkedHashSet<>();
+        rootAdminHosts.add("localhost");
+        rootAdminHosts.add("127.0.0.1");
+        rootAdminHosts.add("::1");
+        if (!cleanBindIp.equals("0.0.0.0") && !cleanBindIp.equals("%") && !cleanBindIp.equals("::")) {
+            rootAdminHosts.add(cleanBindIp);
+        }
+        for (String h : rootAdminHosts) {
+            writeUserCredentials(out, "root", h, safePassword);
+            out.append("GRANT ALL PRIVILEGES ON *.* TO 'root'@'");
+            SecurityUtils.appendSqlEscaped(out, h.toCharArray());
+            out.append("' WITH GRANT OPTION;\n");
+        }
+
+        if (safeUser.equalsIgnoreCase("root")) {
+            if (grantHost.equals("%")) {
+                writeUserCredentials(out, "root", "%", safePassword);
+                out.append("GRANT ALL PRIVILEGES ON `");
+                out.append(dbName);
+                out.append("`.* TO 'root'@'%';\n");
+            }
+        } else {
+            Set<String> appHosts = new LinkedHashSet<>();
+            appHosts.add(grantHost);
+            appHosts.add("127.0.0.1");
+            appHosts.add("localhost");
+            appHosts.add("::1");
+            for (String h : appHosts) {
+                writeUserCredentials(out, safeUser, h, safePassword);
+                out.append("GRANT ALL PRIVILEGES ON `");
+                out.append(dbName);
+                out.append("`.* TO '");
+                out.append(safeUser);
+                out.append("'@'");
+                SecurityUtils.appendSqlEscaped(out, h.toCharArray());
+                out.append("';\n");
+            }
+        }
+        out.append("FLUSH PRIVILEGES;\n");
     }
 
-    private static void writeUserCredentials(BufferedWriter w, String user, String host, String authHash)
-            throws IOException {
-        w.write("CREATE USER IF NOT EXISTS '");
-        w.write(user);
-        w.write("'@'");
-        SecurityUtils.appendSqlEscaped(w, host.toCharArray());
-        w.write("' IDENTIFIED VIA mysql_native_password USING '");
-        w.write(authHash);
-        w.write("';\n");
+    private void applyBootstrapSql(
+            File dataDir, File mysqld, String dbName, String safeUser, char[] password, String cleanBindIp)
+            throws IOException, InterruptedException {
+        List<String> cmd = List.of(
+                mysqld.getAbsolutePath(),
+                "--no-defaults",
+                "--basedir=" + binariesDir.getAbsolutePath(),
+                "--datadir=" + dataDir.getAbsolutePath(),
+                "--bootstrap");
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(binariesDir.getAbsoluteFile());
+        pb.environment().put("TZ", TimeZone.getDefault().getID());
+        BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
 
-        w.write("ALTER USER IF EXISTS '");
-        w.write(user);
-        w.write("'@'");
-        SecurityUtils.appendSqlEscaped(w, host.toCharArray());
-        w.write("' IDENTIFIED VIA mysql_native_password USING '");
-        w.write(authHash);
-        w.write("';\n");
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        Thread drainThread = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            try (InputStream is = proc.getInputStream()) {
+                int read;
+                while ((read = is.read(buf)) != -1) {
+                    if (captured.size() < 65536) {
+                        captured.write(buf, 0, Math.min(read, 65536 - captured.size()));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, "dbc-bootstrap-drain");
+        drainThread.setDaemon(true);
+        drainThread.start();
+
+        try (BufferedWriter w = new BufferedWriter(
+                new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
+            writeBootstrapSql(w, dbName, safeUser, password, cleanBindIp);
+        }
+
+        boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
+        if (!finished) {
+            proc.destroyForcibly();
+            drainThread.join(1000);
+            throw new RuntimeException("MariaDB bootstrap timed out for database " + dbName);
+        }
+        drainThread.join(2000);
+
+        if (proc.exitValue() != 0) {
+            String details = captured.toString(StandardCharsets.UTF_8).trim();
+            throw new RuntimeException(
+                    "MariaDB bootstrap failed (exit " + proc.exitValue() + ") for " + dbName
+                            + (details.isEmpty() ? "" : ": " + details));
+        }
+    }
+
+    private static void writeUserCredentials(Appendable out, String user, String host, char[] password)
+            throws IOException {
+        out.append("CREATE USER IF NOT EXISTS '");
+        out.append(user);
+        out.append("'@'");
+        SecurityUtils.appendSqlEscaped(out, host.toCharArray());
+        out.append("' IDENTIFIED BY '");
+        SecurityUtils.appendSqlEscaped(out, password);
+        out.append("';\n");
+
+        out.append("ALTER USER IF EXISTS '");
+        out.append(user);
+        out.append("'@'");
+        SecurityUtils.appendSqlEscaped(out, host.toCharArray());
+        out.append("' IDENTIFIED BY '");
+        SecurityUtils.appendSqlEscaped(out, password);
+        out.append("';\n");
     }
 
     private File prepareErrorLogFile(File dataDir) {
@@ -691,70 +744,66 @@ public class DatabaseManager {
                     throw new IllegalStateException("Could not find mariadbd or mysqld in " + binDir.getAbsolutePath());
                 }
 
+                applyBootstrapSql(dataDir, mysqld, name, safeUser, config.getPassword(), cleanBindIp);
+
                 File pidFile = new File(dataDir, "mysql.pid");
                 File errLogFile = prepareErrorLogFile(dataDir);
                 long logOffset = errLogFile.exists() ? errLogFile.length() : 0L;
 
-                Path initSql = writeInitSqlFile(name, safeUser, config.getPassword(), cleanBindIp);
-                try {
-                    List<String> cmd = new ArrayList<>();
-                    cmd.add(mysqld.getAbsolutePath());
-                    cmd.add("--no-defaults");
-                    cmd.add("--basedir=" + binariesDir.getAbsolutePath());
-                    cmd.add("--datadir=" + dataDir.getAbsolutePath());
-                    cmd.add("--port=" + config.getPort());
-                    cmd.add("--pid-file=" + pidFile.getAbsolutePath());
-                    cmd.add("--init-file=" + initSql.toAbsolutePath());
-                    cmd.add("--max_allowed_packet=64M");
-                    cmd.add("--max-connect-errors=1000000");
-                    cmd.add("--console");
+                List<String> cmd = new ArrayList<>();
+                cmd.add(mysqld.getAbsolutePath());
+                cmd.add("--no-defaults");
+                cmd.add("--basedir=" + binariesDir.getAbsolutePath());
+                cmd.add("--datadir=" + dataDir.getAbsolutePath());
+                cmd.add("--port=" + config.getPort());
+                cmd.add("--pid-file=" + pidFile.getAbsolutePath());
+                cmd.add("--max_allowed_packet=64M");
+                cmd.add("--max-connect-errors=1000000");
+                cmd.add("--console");
 
-                    if (!BinaryManager.isWindows()) {
-                        Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
-                        cmd.add("--socket=" + socketPath.toAbsolutePath());
-                    }
-                    if (!cleanBindIp.equals("%")) {
-                        cmd.add("--bind-address=" + cleanBindIp);
-                    }
-
-                    LogManager.debug("Launching MariaDB daemon for '" + name + "' at " + dataDir.getAbsolutePath());
-                    ProcessBuilder pb = new ProcessBuilder(cmd);
-                    pb.directory(binariesDir.getAbsoluteFile());
-                    pb.environment().put("TZ", TimeZone.getDefault().getID());
-                    BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-                    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
-                    pb.redirectErrorStream(true);
-                    Process proc = pb.start();
-
-                    boolean started = false;
-                    for (int i = 0; i < 60; i++) {
-                        if (!proc.isAlive()) {
-                            break;
-                        }
-                        if (checkDatabaseResponsiveOnce(config) && proc.isAlive()) {
-                            started = true;
-                            break;
-                        }
-                        Thread.sleep(500);
-                    }
-
-                    if (!started) {
-                        proc.destroyForcibly();
-                        String details = readTailFromOffset(errLogFile, logOffset);
-                        throw new RuntimeException(
-                                "Database process for " + name + " failed to start on port " + config.getPort()
-                                        + details);
-                    }
-
-                    synchronized (portCheckLock) {
-                        activeProcesses.put(name, proc);
-                        activeConfigs.put(name, config);
-                    }
-                    System.out.println("Database " + name + " successfully started!");
-                    return true;
-                } finally {
-                    Files.deleteIfExists(initSql);
+                if (!BinaryManager.isWindows()) {
+                    Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+                    cmd.add("--socket=" + socketPath.toAbsolutePath());
                 }
+                if (!cleanBindIp.equals("%")) {
+                    cmd.add("--bind-address=" + cleanBindIp);
+                }
+
+                LogManager.debug("Launching MariaDB daemon for '" + name + "' at " + dataDir.getAbsolutePath());
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.directory(binariesDir.getAbsoluteFile());
+                pb.environment().put("TZ", TimeZone.getDefault().getID());
+                BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
+                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
+                pb.redirectErrorStream(true);
+                Process proc = pb.start();
+
+                boolean started = false;
+                for (int i = 0; i < 60; i++) {
+                    if (!proc.isAlive()) {
+                        break;
+                    }
+                    if (checkDatabaseResponsiveOnce(config) && proc.isAlive()) {
+                        started = true;
+                        break;
+                    }
+                    Thread.sleep(500);
+                }
+
+                if (!started) {
+                    proc.destroyForcibly();
+                    String details = readTailFromOffset(errLogFile, logOffset);
+                    throw new RuntimeException(
+                            "Database process for " + name + " failed to start on port " + config.getPort()
+                                    + details);
+                }
+
+                synchronized (portCheckLock) {
+                    activeProcesses.put(name, proc);
+                    activeConfigs.put(name, config);
+                }
+                System.out.println("Database " + name + " successfully started!");
+                return true;
             } catch (Exception e) {
                 System.err.println("Failed to start database " + name + ": " + e.getMessage());
                 return false;

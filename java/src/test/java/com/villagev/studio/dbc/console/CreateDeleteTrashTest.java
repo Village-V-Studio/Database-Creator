@@ -74,7 +74,13 @@ public class CreateDeleteTrashTest {
         assertFalse(Files.exists(db1));
         assertTrue(Files.isRegularFile(res1.trashPath().resolve("ibdata1")));
         assertTrue(Files.isRegularFile(res1.trashPath().resolve(TrashManager.META_FILE_NAME)));
-        assertTrue(Files.isRegularFile(res1.trashPath().resolve(TrashManager.CONFIG_BACKUP_NAME)));
+        Path cfgBackupPath = res1.trashPath().resolve(TrashManager.CONFIG_BACKUP_NAME);
+        assertTrue(Files.isRegularFile(cfgBackupPath));
+        String cfgBackupText = Files.readString(cfgBackupPath, StandardCharsets.UTF_8);
+        assertTrue(cfgBackupText.contains("# Password omitted for security"));
+        assertTrue(cfgBackupText.contains("password = \"\""));
+        assertFalse(cfgBackupText.contains("Sec\\\"ret"));
+        assertFalse(cfgBackupText.contains("ret\\\\1"));
         assertEquals(1, trashManager.countTrashItems());
 
         // 2. Cleanup after 6 days must keep the archived DB

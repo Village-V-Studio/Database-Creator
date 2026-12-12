@@ -143,6 +143,21 @@ def format_database_toml(name: str, db: DatabaseConfig) -> str:
     )
 
 
+def format_database_archive_toml(name: str, db: DatabaseConfig) -> str:
+    return (
+        "# Password omitted for security\n"
+        f"[database.{name}]\n"
+        f'ip = "{_escape_toml_basic_string(db.ip)}"\n'
+        f"port = {db.port}\n"
+        f'username = "{_escape_toml_basic_string(db.username)}"\n'
+        'password = ""\n'
+        f"auto-start = {'true' if db.auto_start else 'false'}\n"
+        f"auto-backup = {'true' if db.auto_backup else 'false'}\n"
+        f"backup-interval = {max(1, db.backup_interval)}\n"
+        f"max-local-backups = {db.max_local_backups}\n"
+    )
+
+
 def _extract_toml_table_header(line: str) -> str | None:
     trimmed = line.strip()
     if not trimmed.startswith("["):

@@ -29,7 +29,6 @@ from dbc.core.security import (
     escape_sql_literal,
     format_my_cnf_bytes,
     mariadb_client_auth,
-    mysql_native_password_hash,
 )
 from dbc.core.trash_manager import DeleteOutcome, TrashManager
 
@@ -147,9 +146,6 @@ class TestDBC(unittest.TestCase):
         self.assertEqual('[client]\npassword="p\\"a\\\\s\\ns\\rw"\n', payload)
         self.assertEqual("a''b\\\\c\\n\\r\\0", escape_sql_literal("a'b\\c\n\r\0"))
 
-        self.assertEqual("*6C8989366EAF75BB670AD8EA7A7FC1176A95CEF4", mysql_native_password_hash("mypass"))
-        self.assertEqual("", mysql_native_password_hash(""))
-
         env: dict[str, str] = {}
         with mariadb_client_auth("SecretPass!1", env) as (args, pass_fds):
             if os.name != "nt" and Path("/dev/fd").is_dir():
@@ -160,13 +156,10 @@ class TestDBC(unittest.TestCase):
                 self.assertEqual(["--no-defaults"], args)
                 self.assertEqual("SecretPass!1", env.get("MYSQL_PWD"))
 
-        init_sql = DatabaseManager._write_init_sql_file("mydb", "app_u", "SecretClearPass99!", "127.0.0.1")
-        try:
-            sql_text = init_sql.read_text(encoding="utf-8")
-            self.assertNotIn("SecretClearPass99!", sql_text)
-            self.assertIn(mysql_native_password_hash("SecretClearPass99!"), sql_text)
-        finally:
-            init_sql.unlink(missing_ok=True)
+        sql_text = DatabaseManager._build_bootstrap_sql("mydb", "app_u", "SecretClear'Pass99!", "127.0.0.1")
+        self.assertTrue(sql_text.startswith("FLUSH PRIVILEGES;\n"))
+        self.assertIn("IDENTIFIED BY 'SecretClear''Pass99!';", sql_text)
+        self.assertNotIn("IDENTIFIED VIA mysql_native_password", sql_text)
 
     def test_zip_slip_and_sha256_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,7 +242,12 @@ class TestDBC(unittest.TestCase):
             assert res1.trash_path is not None
             self.assertTrue((res1.trash_path / "ibdata1").is_file())
             self.assertTrue((res1.trash_path / TrashManager.META_FILE_NAME).is_file())
-            self.assertTrue((res1.trash_path / TrashManager.CONFIG_BACKUP_NAME).is_file())
+            cfg_backup_file = res1.trash_path / TrashManager.CONFIG_BACKUP_NAME
+            self.assertTrue(cfg_backup_file.is_file())
+            cfg_backup_text = cfg_backup_file.read_text(encoding="utf-8")
+            self.assertIn("# Password omitted for security", cfg_backup_text)
+            self.assertIn('password = ""', cfg_backup_text)
+            self.assertNotIn('p\\"\\\\1', cfg_backup_text)
             self.assertEqual(1, tm.count_trash_items())
 
             import time

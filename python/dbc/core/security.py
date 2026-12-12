@@ -1,4 +1,3 @@
-import hashlib
 import os
 import subprocess
 import sys
@@ -130,15 +129,6 @@ def mariadb_client_auth(password: str | None, env: dict[str, str]) -> Iterator[t
         yield ["--no-defaults"], ()
     finally:
         env.pop("MYSQL_PWD", None)
-
-
-def mysql_native_password_hash(password: str | None) -> str:
-    """Compute MariaDB/MySQL mysql_native_password double-SHA1 hash (*HEX)."""
-    if not password:
-        return ""
-    stage1 = hashlib.sha1(password.encode("utf-8")).digest()
-    stage2 = hashlib.sha1(stage1).hexdigest().upper()
-    return f"*{stage2}"
 
 
 def escape_sql_literal(val: str) -> str:

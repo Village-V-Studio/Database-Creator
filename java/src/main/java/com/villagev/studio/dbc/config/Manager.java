@@ -164,6 +164,21 @@ public class Manager {
         return sb.toString();
     }
 
+    public static String formatDatabaseArchiveToml(String name, DatabaseConfig db) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# Password omitted for security\n");
+        sb.append("[database.").append(name).append("]\n");
+        sb.append("ip = \"").append(escapeTomlBasicString(db.getIp())).append("\"\n");
+        sb.append("port = ").append(db.getPort()).append("\n");
+        sb.append("username = \"").append(escapeTomlBasicString(db.getUsername())).append("\"\n");
+        sb.append("password = \"\"\n");
+        sb.append("auto-start = ").append(db.isAutoStart()).append("\n");
+        sb.append("auto-backup = ").append(db.isAutoBackup()).append("\n");
+        sb.append("backup-interval = ").append(db.getBackupInterval()).append("\n");
+        sb.append("max-local-backups = ").append(db.getMaxLocalBackups()).append("\n");
+        return sb.toString();
+    }
+
     private static String escapeTomlBasicString(String value) {
         if (value == null) {
             return "";

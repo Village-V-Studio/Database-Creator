@@ -98,7 +98,10 @@ public class TrashManager {
 
         if (oldConfig != null) {
             Path cfgBackup = destDir.resolve(CONFIG_BACKUP_NAME);
-            Files.writeString(cfgBackup, Manager.formatDatabaseToml(dbName, oldConfig), StandardCharsets.UTF_8);
+            Files.writeString(
+                    cfgBackup,
+                    Manager.formatDatabaseArchiveToml(dbName, oldConfig),
+                    StandardCharsets.UTF_8);
             SecurityUtils.secureFile(cfgBackup);
         }
 
