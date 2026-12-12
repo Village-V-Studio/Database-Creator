@@ -62,6 +62,8 @@ max-local-backups = 7 # local file retention limit (0 = keep all local backups)
 ## 🚀 Interactive Commands
 
 Control running databases via the built-in CLI shell:
+- `create [name]` — Interactively create a new database (prompts for IP, port, username, confirmed password, auto-start/backup) and add it to `config.toml`.
+- `delete <name> [--force]` — Stop and remove a database from `config.toml`, moving its data to `trash/` for 7 days (auto-deleted after 7 days) or permanently deleting immediately with `--force` (`-f`).
 - `enable [name1,name2]` — Start one or multiple databases (separated by commas).
 - `disable [name1,name2]` — Stop one or multiple databases.
 - `reload [name1,name2]` — Reload configuration and apply changes. If no names provided, applies to all databases.

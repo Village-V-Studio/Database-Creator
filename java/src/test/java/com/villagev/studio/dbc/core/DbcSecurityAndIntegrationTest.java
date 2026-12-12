@@ -89,6 +89,10 @@ public class DbcSecurityAndIntegrationTest {
         StringBuilder sql = new StringBuilder();
         SecurityUtils.appendSqlEscaped(sql, "x'y\\z\n1\r2\0".toCharArray());
         assertEquals("x''y\\\\z\\n1\\r2\\0", sql.toString());
+
+        assertEquals("*6C8989366EAF75BB670AD8EA7A7FC1176A95CEF4",
+                SecurityUtils.mysqlNativePasswordHash("mypass".toCharArray()));
+        assertEquals("", SecurityUtils.mysqlNativePasswordHash(new char[0]));
     }
 
     @Test
@@ -243,6 +247,23 @@ public class DbcSecurityAndIntegrationTest {
                         "RotatedPass456!".toCharArray(), "USE testdb; SELECT 1;");
                 if (newPwRc != 0) {
                     throw new AssertionError("New rotated password failed with rc=" + newPwRc);
+                }
+
+                // 7. Partial initialization crash recovery (.dbc_initializing marker)
+                dbManager.stopDatabase("testdb");
+                Path crashDir = workDir.resolve("databases").resolve("crashtest");
+                Files.createDirectories(crashDir.resolve("mysql"));
+                Files.writeString(crashDir.resolve("mysql").resolve("broken_partial.txt"), "corrupt");
+                Files.writeString(crashDir.resolve(DatabaseManager.INIT_MARKER_NAME), "initializing\n");
+                DatabaseConfig crashCfg = new DatabaseConfig();
+                crashCfg.setPort(freePort);
+                crashCfg.setPassword("CrashRecover!1".toCharArray());
+                if (!dbManager.startDatabase("crashtest", crashCfg)) {
+                    throw new AssertionError("Failed to recover crashed partial DB initialization");
+                }
+                if (Files.exists(crashDir.resolve(DatabaseManager.INIT_MARKER_NAME))
+                        || Files.exists(crashDir.resolve("mysql").resolve("broken_partial.txt"))) {
+                    throw new AssertionError("Crash recovery marker or partial file remained after recovery");
                 }
             } finally {
                 dbManager.stopAll();

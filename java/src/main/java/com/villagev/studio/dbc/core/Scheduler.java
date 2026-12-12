@@ -15,18 +15,26 @@ import com.villagev.studio.dbc.config.Manager;
 
 public class Scheduler {
     private static final long RETRY_BACKOFF_MINUTES = 15L;
+    private static final long TRASH_CLEANUP_INTERVAL_MINUTES = 60L;
 
     private final Manager configManager;
     private final BackupManager backupManager;
+    private final TrashManager trashManager;
     private final ScheduledExecutorService executorService;
     private final ExecutorService backupExecutor;
     private final Map<String, Instant> lastBackupTimes = new ConcurrentHashMap<>();
     private final Map<String, Instant> lastAttemptTimes = new ConcurrentHashMap<>();
     private final Set<String> activeBackups = ConcurrentHashMap.newKeySet();
+    private volatile Instant lastTrashCleanup = Instant.EPOCH;
 
     public Scheduler(Manager configManager, BackupManager backupManager) {
+        this(configManager, backupManager, new TrashManager());
+    }
+
+    public Scheduler(Manager configManager, BackupManager backupManager, TrashManager trashManager) {
         this.configManager = configManager;
         this.backupManager = backupManager;
+        this.trashManager = trashManager;
         this.executorService = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "dbc-scheduler");
             t.setDaemon(true);
@@ -40,6 +48,8 @@ public class Scheduler {
     }
 
     public void start() {
+        trashManager.cleanupExpiredTrash();
+        lastTrashCleanup = Instant.now();
         executorService.scheduleAtFixedRate(this::checkBackups, 1, 1, TimeUnit.MINUTES);
     }
 
@@ -62,6 +72,10 @@ public class Scheduler {
             if (config == null)
                 return;
             Instant now = Instant.now();
+            if (Duration.between(lastTrashCleanup, now).toMinutes() >= TRASH_CLEANUP_INTERVAL_MINUTES) {
+                trashManager.cleanupExpiredTrash();
+                lastTrashCleanup = now;
+            }
             for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
                 String dbName = entry.getKey();
                 DatabaseConfig dbConfig = entry.getValue();

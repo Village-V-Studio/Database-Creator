@@ -6,24 +6,35 @@ from typing import Dict, Set
 
 from dbc.config.manager import ConfigManager
 from dbc.core.backup_manager import BackupManager
+from dbc.core.trash_manager import TrashManager
 
 
 class Scheduler:
     RETRY_BACKOFF_MINUTES = 15.0
+    TRASH_CLEANUP_INTERVAL_SECONDS = 3600.0
 
-    def __init__(self, config_manager: ConfigManager, backup_manager: BackupManager):
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        backup_manager: BackupManager,
+        trash_manager: TrashManager | None = None,
+    ):
         self.config_manager = config_manager
         self.backup_manager = backup_manager
+        self.trash_manager = trash_manager or TrashManager()
         self._stop_event = threading.Event()
         self._backup_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._last_backup_times: Dict[str, float] = {}
         self._last_attempt_times: Dict[str, float] = {}
+        self._last_trash_cleanup: float = 0.0
         self._active_backups: Set[str] = set()
         self._futures: Set[concurrent.futures.Future] = set()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        self.trash_manager.cleanup_expired_trash()
+        self._last_trash_cleanup = time.time()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="dbc-scheduler")
         self._thread.start()
 
@@ -45,6 +56,9 @@ class Scheduler:
             if not config:
                 return
             now = time.time()
+            if (now - self._last_trash_cleanup) >= self.TRASH_CLEANUP_INTERVAL_SECONDS:
+                self.trash_manager.cleanup_expired_trash()
+                self._last_trash_cleanup = now
             for db_name, db_config in config.databases.items():
                 if not db_config or not db_config.auto_backup:
                     continue

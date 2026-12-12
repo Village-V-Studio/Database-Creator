@@ -6,7 +6,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -17,6 +16,7 @@ from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
 from dbc.core.scheduler import Scheduler
 from dbc.core.security import secure_path
+from dbc.core.trash_manager import TrashManager
 
 
 def get_version() -> str:
@@ -156,7 +156,8 @@ def main() -> int:
 
         db_manager = DatabaseManager(config)
         backup_manager = BackupManager(db_manager)
-        scheduler = Scheduler(config_manager, backup_manager)
+        trash_manager = TrashManager()
+        scheduler = Scheduler(config_manager, backup_manager, trash_manager)
 
         shutting_down = False
 
@@ -192,7 +193,7 @@ def main() -> int:
 
         scheduler.start()
 
-        console = ConsoleManager(config_manager, db_manager, backup_manager)
+        console = ConsoleManager(config_manager, db_manager, backup_manager, trash_manager)
         console.start()
 
         _shutdown(close_logs=False)

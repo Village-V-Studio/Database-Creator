@@ -28,6 +28,7 @@ import com.villagev.studio.dbc.config.DatabaseConfig;
 
 public class DatabaseManager {
     private static final long MAX_ERROR_LOG_BYTES = 10L * 1024L * 1024L;
+    public static final String INIT_MARKER_NAME = ".dbc_initializing";
 
     private final Map<String, Process> activeProcesses = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> activeConfigs = new ConcurrentHashMap<>();
@@ -115,7 +116,7 @@ public class DatabaseManager {
         });
     }
 
-    private boolean isPortOpen(String host, int port, int timeoutMs) {
+    public static boolean isPortOpen(String host, int port, int timeoutMs) {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), timeoutMs);
             return true;
@@ -269,8 +270,31 @@ public class DatabaseManager {
         }
     }
 
+    private static void cleanPartialInitDir(Path dataDir) throws IOException {
+        if (!Files.isDirectory(dataDir)) {
+            return;
+        }
+        try (var stream = Files.walk(dataDir)) {
+            stream.sorted(java.util.Comparator.reverseOrder())
+                    .filter(p -> !p.equals(dataDir))
+                    .forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                        }
+                    });
+        }
+    }
+
     private void initializeDataDirIfNeeded(File dataDir) throws Exception {
         recoverMisplacedDataDirIfNeeded(dataDir);
+        Path initMarker = dataDir.toPath().resolve(INIT_MARKER_NAME);
+        if (Files.exists(initMarker)) {
+            System.out.println("[DatabaseManager] Detected incomplete initialization for '" + dataDir.getName()
+                    + "' from an unexpected interruption. Cleaning up and re-initializing...");
+            cleanPartialInitDir(dataDir.toPath());
+        }
+
         File mysqlSysDir = new File(dataDir, "mysql");
         if (mysqlSysDir.isDirectory() && mysqlSysDir.list() != null && mysqlSysDir.list().length > 0) {
             LogManager.debug("Data directory '" + dataDir.getPath() + "' is already initialized.");
@@ -280,7 +304,16 @@ public class DatabaseManager {
         LogManager.debug("Initializing new MariaDB data directory at: " + dataDir.getAbsolutePath());
         dataDir.mkdirs();
         SecurityUtils.secureDirectory(dataDir.toPath());
+        Files.writeString(initMarker, "initializing\n", StandardCharsets.UTF_8);
+        SecurityUtils.secureFile(initMarker);
 
+        runDbInstaller(dataDir);
+        if (new File(dataDir, "mysql").isDirectory()) {
+            Files.deleteIfExists(initMarker);
+        }
+    }
+
+    private void runDbInstaller(File dataDir) throws Exception {
         String ext = BinaryManager.isWindows() ? ".exe" : "";
         File binDir = new File(binariesDir, "bin");
 
@@ -415,7 +448,7 @@ public class DatabaseManager {
     private Path writeInitSqlFile(String dbName, String safeUser, char[] password, String cleanBindIp)
             throws IOException {
         Path initSql = SecurityUtils.createSecureTempFile("dbc_init_", ".sql");
-        char[] pwChars = password != null ? password : new char[0];
+        String authHash = SecurityUtils.mysqlNativePasswordHash(password);
         String sysUser = System.getProperty("user.name", "root");
         String localHostname = "";
         try {
@@ -466,7 +499,7 @@ public class DatabaseManager {
                 rootAdminHosts.add(cleanBindIp);
             }
             for (String h : rootAdminHosts) {
-                writeUserCredentials(w, "root", h, pwChars);
+                writeUserCredentials(w, "root", h, authHash);
                 w.write("GRANT ALL PRIVILEGES ON *.* TO 'root'@'");
                 SecurityUtils.appendSqlEscaped(w, h.toCharArray());
                 w.write("' WITH GRANT OPTION;\n");
@@ -474,7 +507,7 @@ public class DatabaseManager {
 
             if (safeUser.equalsIgnoreCase("root")) {
                 if (grantHost.equals("%")) {
-                    writeUserCredentials(w, "root", "%", pwChars);
+                    writeUserCredentials(w, "root", "%", authHash);
                     w.write("GRANT ALL PRIVILEGES ON `");
                     w.write(dbName);
                     w.write("`.* TO 'root'@'%';\n");
@@ -486,7 +519,7 @@ public class DatabaseManager {
                 appHosts.add("localhost");
                 appHosts.add("::1");
                 for (String h : appHosts) {
-                    writeUserCredentials(w, safeUser, h, pwChars);
+                    writeUserCredentials(w, safeUser, h, authHash);
                     w.write("GRANT ALL PRIVILEGES ON `");
                     w.write(dbName);
                     w.write("`.* TO '");
@@ -501,22 +534,22 @@ public class DatabaseManager {
         return initSql;
     }
 
-    private static void writeUserCredentials(BufferedWriter w, String user, String host, char[] pwChars)
+    private static void writeUserCredentials(BufferedWriter w, String user, String host, String authHash)
             throws IOException {
         w.write("CREATE USER IF NOT EXISTS '");
         w.write(user);
         w.write("'@'");
         SecurityUtils.appendSqlEscaped(w, host.toCharArray());
-        w.write("' IDENTIFIED BY '");
-        SecurityUtils.appendSqlEscaped(w, pwChars);
+        w.write("' IDENTIFIED VIA mysql_native_password USING '");
+        w.write(authHash);
         w.write("';\n");
 
         w.write("ALTER USER IF EXISTS '");
         w.write(user);
         w.write("'@'");
         SecurityUtils.appendSqlEscaped(w, host.toCharArray());
-        w.write("' IDENTIFIED BY '");
-        SecurityUtils.appendSqlEscaped(w, pwChars);
+        w.write("' IDENTIFIED VIA mysql_native_password USING '");
+        w.write(authHash);
         w.write("';\n");
     }
 

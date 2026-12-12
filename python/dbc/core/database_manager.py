@@ -17,14 +17,16 @@ from dbc.core.log_manager import LogManager
 from dbc.core.security import (
     create_secure_temp_file,
     escape_sql_literal,
+    mariadb_client_auth,
+    mysql_native_password_hash,
     resolve_unix_socket_path,
     secure_path,
-    write_my_cnf,
 )
 
 
 class DatabaseManager:
     MAX_ERROR_LOG_BYTES = 10 * 1024 * 1024
+    INIT_MARKER_NAME = ".dbc_initializing"
 
     def __init__(self, app_config: AppConfig | None = None):
         self.active_processes: Dict[str, subprocess.Popen] = {}
@@ -122,12 +124,16 @@ class DatabaseManager:
             LogManager.debug(f"Zombie cleanup check skipped: {e}")
 
     @staticmethod
-    def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         try:
             with socket.create_connection((host, port), timeout=timeout):
                 return True
         except Exception:
             return False
+
+    @classmethod
+    def _is_port_open(cls, host: str, port: int, timeout: float = 0.5) -> bool:
+        return cls.is_port_open(host, port, timeout)
 
     def _check_database_responsive_once(self, config: DatabaseConfig) -> bool:
         host = self.resolve_connect_host(config.ip)
@@ -220,8 +226,29 @@ class DatabaseManager:
             except Exception as e:
                 print(f"[DatabaseManager] Warning: failed to recover misplaced data dir: {e}", file=sys.stderr)
 
+    @staticmethod
+    def _clean_partial_init_dir(data_dir: Path) -> None:
+        if not data_dir.is_dir():
+            return
+        for child in list(data_dir.iterdir()):
+            try:
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+            except Exception:
+                pass
+
     def _initialize_datadir_if_needed(self, data_dir: Path) -> None:
         self._recover_misplaced_datadir_if_needed(data_dir)
+        init_marker = data_dir / self.INIT_MARKER_NAME
+        if init_marker.exists():
+            print(
+                f"[DatabaseManager] Detected incomplete initialization for '{data_dir.name}' "
+                "from an unexpected interruption. Cleaning up and re-initializing..."
+            )
+            self._clean_partial_init_dir(data_dir)
+
         mysql_sys_dir = data_dir / "mysql"
         if mysql_sys_dir.is_dir() and any(mysql_sys_dir.iterdir()):
             LogManager.debug(f"Data directory '{data_dir}' is already initialized.")
@@ -230,7 +257,14 @@ class DatabaseManager:
         LogManager.debug(f"Initializing new MariaDB data directory at: {data_dir.resolve()}")
         data_dir.mkdir(parents=True, exist_ok=True)
         secure_path(data_dir, is_dir=True)
+        init_marker.write_text("initializing\n", encoding="utf-8")
+        secure_path(init_marker, is_dir=False)
 
+        self._run_db_installer(data_dir)
+        if (data_dir / "mysql").is_dir():
+            init_marker.unlink(missing_ok=True)
+
+    def _run_db_installer(self, data_dir: Path) -> None:
         ext = ".exe" if BinaryManager.is_windows() else ""
         bin_dir = self.binaries_dir / "bin"
         env = os.environ.copy()
@@ -313,30 +347,35 @@ class DatabaseManager:
         if not mysql_exe.exists():
             mysql_exe = self.binaries_dir / "bin" / f"mysql{ext}"
 
-        cnf_path = create_secure_temp_file("dbc_sql_", ".cnf")
-        try:
-            write_my_cnf(cnf_path, password)
+        env = os.environ.copy()
+        BinaryManager.configure_library_environment(env, self.binaries_dir)
+        with mariadb_client_auth(password, env) as (auth_args, pass_fds):
             cmd = [
                 str(mysql_exe.resolve()),
-                f"--defaults-file={cnf_path.resolve()}",
+                *auth_args,
                 "--protocol=tcp",
                 "-h", host,
                 "-P", str(port),
                 "-u", admin_user,
                 "-e", sql,
             ]
-            env = os.environ.copy()
-            BinaryManager.configure_library_environment(env, self.binaries_dir)
-            res = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+            res = subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+                **run_kwargs,
+            )
             if res.returncode != 0:
                 raise RuntimeError(f"SQL exited with code {res.returncode}")
-        finally:
-            cnf_path.unlink(missing_ok=True)
 
     @staticmethod
     def _write_init_sql_file(db_name: str, safe_user: str, password: str, clean_bind_ip: str) -> Path:
         init_sql = create_secure_temp_file("dbc_init_", ".sql")
-        safe_pass = escape_sql_literal(password or "")
+        auth_hash = mysql_native_password_hash(password)
         sys_user = getpass.getuser()
         try:
             local_hostname = socket.gethostname()
@@ -366,14 +405,14 @@ class DatabaseManager:
             root_hosts.append(clean_bind_ip)
         for h in root_hosts:
             eh = escape_sql_literal(h)
-            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
-            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
             lines.append(f"GRANT ALL PRIVILEGES ON *.* TO 'root'@'{eh}' WITH GRANT OPTION;")
 
         if safe_user.lower() == "root":
             if grant_host == "%":
-                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
-                lines.append(f"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
+                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+                lines.append(f"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
                 lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO 'root'@'%';")
         else:
             app_hosts: list[str] = []
@@ -382,8 +421,8 @@ class DatabaseManager:
                     app_hosts.append(h)
             for h in app_hosts:
                 eh = escape_sql_literal(h)
-                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
-                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
+                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED VIA mysql_native_password USING '{auth_hash}';")
                 lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{safe_user}'@'{eh}';")
 
         lines.append("FLUSH PRIVILEGES;")
@@ -433,7 +472,7 @@ class DatabaseManager:
                 self.active_processes.pop(name, None)
                 self.active_configs.pop(name, None)
 
-            if not re.match(r"^[a-zA-Z0-9_-]+$", name):
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
                 print(f"Invalid database name: '{name}'. Only alphanumeric characters, hyphens, and underscores are allowed.", file=sys.stderr)
                 return False
             if not (1 <= config.port <= 65535):
@@ -441,7 +480,7 @@ class DatabaseManager:
                 return False
 
             safe_user = config.username or "root"
-            if not re.match(r"^[a-zA-Z0-9_]+$", safe_user):
+            if not re.fullmatch(r"[a-zA-Z0-9_]+", safe_user):
                 print(f"Invalid username for database '{name}': must only contain alphanumeric characters and underscores.", file=sys.stderr)
                 return False
 
@@ -473,7 +512,7 @@ class DatabaseManager:
                     BinaryManager.ensure_executable_permissions(self.binaries_dir)
 
                 clean_bind_ip = self.normalize_bind_address(config.ip)
-                if not re.match(r"^[a-zA-Z0-9.:_-]+$", clean_bind_ip) and clean_bind_ip != "%":
+                if not re.fullmatch(r"[a-zA-Z0-9.:_-]+", clean_bind_ip) and clean_bind_ip != "%":
                     raise ValueError("Invalid IP address or hostname in config.")
                 connect_host = self.resolve_connect_host(clean_bind_ip)
 
@@ -582,16 +621,15 @@ class DatabaseManager:
                         if not mysqladmin.exists():
                             mysqladmin = self.binaries_dir / "bin" / f"mariadb-admin{ext}"
                         if mysqladmin.exists():
-                            cnf = create_secure_temp_file("myadmin_", ".cnf")
-                            try:
-                                write_my_cnf(cnf, config.password)
-                                LogManager.debug(f"Sending graceful shutdown to '{name}' via mysqladmin on port {config.port}")
-                                env = os.environ.copy()
-                                BinaryManager.configure_library_environment(env, self.binaries_dir)
+                            LogManager.debug(f"Sending graceful shutdown to '{name}' via mysqladmin on port {config.port}")
+                            env = os.environ.copy()
+                            BinaryManager.configure_library_environment(env, self.binaries_dir)
+                            with mariadb_client_auth(config.password, env) as (auth_args, pass_fds):
+                                run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
                                 subprocess.run(
                                     [
                                         str(mysqladmin.resolve()),
-                                        f"--defaults-file={cnf.resolve()}",
+                                        *auth_args,
                                         "--protocol=tcp",
                                         "-u", "root",
                                         f"--port={config.port}",
@@ -603,9 +641,8 @@ class DatabaseManager:
                                     stderr=subprocess.DEVNULL,
                                     timeout=10,
                                     check=False,
+                                    **run_kwargs,
                                 )
-                            finally:
-                                cnf.unlink(missing_ok=True)
                         else:
                             try:
                                 self._execute_sql_securely(

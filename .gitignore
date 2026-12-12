@@ -14,6 +14,7 @@ venv/
 
 databases/
 backups/
+trash/
 logs/
 dbc.lock
 mariaDB_binaries/

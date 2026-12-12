@@ -1,0 +1,280 @@
+package com.villagev.studio.dbc.console;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import com.villagev.studio.dbc.config.AppConfig;
+import com.villagev.studio.dbc.config.DatabaseConfig;
+import com.villagev.studio.dbc.core.BackupManager;
+import com.villagev.studio.dbc.core.BinaryManager;
+import com.villagev.studio.dbc.core.DatabaseManager;
+import com.villagev.studio.dbc.core.TrashManager;
+
+public class CreateDeleteTrashTest {
+
+    @Test
+    void testTomlSectionRemovalPreservesCommentsAndHandlesMultilineStrings() {
+        String original = """
+                # Top level comment
+                time-zone = "local"
+
+                [server]
+                ip = "10.0.0.1"
+
+                [database."db123"] # inline comment
+                ip = "127.0.0.1"
+                port = 3307
+                password = \"\"\"
+                secret
+                [database.keepme]
+                end
+                \"\"\"
+
+                [database.keepme]
+                ip = "127.0.0.1"
+                port = 3308
+                """;
+
+        String updated = com.villagev.studio.dbc.config.Manager.removeDatabaseSectionFromToml(original, "db123");
+        assertTrue(updated.contains("# Top level comment"));
+        assertTrue(updated.contains("[server]"));
+        assertFalse(updated.contains("[database.\"db123\"]"));
+        assertTrue(updated.contains("[database.keepme]"));
+        assertTrue(updated.contains("port = 3308"));
+    }
+
+    @Test
+    void testTrashManagerMoveRetentionExpiryAndPermanentDelete(@TempDir Path tempDir) throws IOException {
+        Path dbsDir = tempDir.resolve("databases");
+        Path trashDir = tempDir.resolve("trash");
+        TrashManager trashManager = new TrashManager(dbsDir, trashDir);
+
+        // 1. Move to trash
+        Path db1 = dbsDir.resolve("db1");
+        Files.createDirectories(db1);
+        Files.writeString(db1.resolve("ibdata1"), "table-data", StandardCharsets.UTF_8);
+
+        DatabaseConfig db1Cfg = new DatabaseConfig();
+        db1Cfg.setPort(3307);
+        db1Cfg.setPassword("Sec\"ret\\1".toCharArray());
+
+        TrashManager.DeleteResult res1 = trashManager.deleteDatabaseData("db1", db1Cfg, false);
+        assertEquals(TrashManager.DeleteOutcome.MOVED_TO_TRASH, res1.outcome());
+        assertNotNull(res1.trashPath());
+        assertFalse(Files.exists(db1));
+        assertTrue(Files.isRegularFile(res1.trashPath().resolve("ibdata1")));
+        assertTrue(Files.isRegularFile(res1.trashPath().resolve(TrashManager.META_FILE_NAME)));
+        assertTrue(Files.isRegularFile(res1.trashPath().resolve(TrashManager.CONFIG_BACKUP_NAME)));
+        assertEquals(1, trashManager.countTrashItems());
+
+        // 2. Cleanup after 6 days must keep the archived DB
+        long now = Instant.now().getEpochSecond();
+        int purgedEarly = trashManager.cleanupExpiredTrash(now + 6L * 86400L);
+        assertEquals(0, purgedEarly);
+        assertEquals(1, trashManager.countTrashItems());
+        assertTrue(Files.exists(res1.trashPath()));
+
+        // 3. Cleanup after 7 days + 10s must purge it permanently
+        int purgedExpired = trashManager.cleanupExpiredTrash(now + 7L * 86400L + 10L);
+        assertEquals(1, purgedExpired);
+        assertEquals(0, trashManager.countTrashItems());
+        assertFalse(Files.exists(res1.trashPath()));
+
+        // 4. Permanent delete skips trash completely
+        Path db2 = dbsDir.resolve("db2");
+        Files.createDirectories(db2);
+        Files.writeString(db2.resolve("ibdata1"), "bye", StandardCharsets.UTF_8);
+
+        TrashManager.DeleteResult res2 = trashManager.deleteDatabaseData("db2", null, true);
+        assertEquals(TrashManager.DeleteOutcome.PERMANENTLY_DELETED, res2.outcome());
+        assertNull(res2.trashPath());
+        assertFalse(Files.exists(db2));
+        assertEquals(0, trashManager.countTrashItems());
+
+        // 5. Same-second collision creates distinct suffixed entries (_1, _2...)
+        for (int i = 0; i < 3; i++) {
+            Path dup = dbsDir.resolve("dupdb");
+            Files.createDirectories(dup);
+            Files.writeString(dup.resolve("marker.txt"), "copy-" + i, StandardCharsets.UTF_8);
+            TrashManager.DeleteResult dupRes = trashManager.deleteDatabaseData("dupdb", null, false);
+            assertEquals(TrashManager.DeleteOutcome.MOVED_TO_TRASH, dupRes.outcome());
+        }
+        assertEquals(3, trashManager.countTrashItems());
+
+        // 6. Reject path traversal
+        assertThrows(IllegalArgumentException.class, () -> trashManager.deleteDatabaseData("../escape", null, true));
+    }
+
+    @Test
+    void testInteractiveCreateAndDeleteCommandsInIsolatedWorkspace(@TempDir Path tempDir) throws Exception {
+        String javaBin = Path.of(System.getProperty("java.home"), "bin",
+                BinaryManager.isWindows() ? "java.exe" : "java").toString();
+        String cp = System.getProperty("java.class.path");
+
+        ProcessBuilder pb = new ProcessBuilder(
+                javaBin,
+                "-cp", cp,
+                CliFlowRunner.class.getName(),
+                tempDir.toAbsolutePath().toString());
+        pb.directory(tempDir.toFile());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        byte[] output = p.getInputStream().readAllBytes();
+        boolean finished = p.waitFor(60, TimeUnit.SECONDS);
+        if (!finished) {
+            p.destroyForcibly();
+            fail("Interactive create/delete CLI runner timed out");
+        }
+        assertEquals(0, p.exitValue(),
+                "CLI flow runner failed:\n" + new String(output, StandardCharsets.UTF_8));
+    }
+
+    public static class CliFlowRunner {
+        public static void main(String[] args) throws Exception {
+            Path workDir = Path.of(args[0]);
+            com.villagev.studio.dbc.config.Manager configManager = new com.villagev.studio.dbc.config.Manager();
+            configManager.loadConfig();
+
+            // Create fake data dir for example DB so we can test trash vs permanent delete cleanly
+            DatabaseManager dbManager = new DatabaseManager(configManager.getConfig());
+            BackupManager backupManager = new BackupManager(dbManager);
+            TrashManager trashManager = new TrashManager(workDir.resolve("databases"), workDir.resolve("trash"));
+            Manager console = new Manager(configManager, dbManager, backupManager, trashManager);
+
+            try {
+                // 1. Create db123 with password mismatch first, then matching password, custom port, don't auto-start now
+                Queue<String> lineInputs = new ArrayDeque<>(List.of(
+                        "127.0.0.1", // IP
+                        "3306",      // Port conflict with 'example' -> should reprompt!
+                        "3315",      // Valid port
+                        "app_u",     // Username
+                        "n",         // Auto-start
+                        "y",         // Auto-backup
+                        "12",        // Backup interval
+                        "5",         // Max local backups
+                        "n"          // Start now? no
+                ));
+                Queue<String> pwInputs = new ArrayDeque<>(List.of(
+                        "PassA", "PassB",       // mismatch -> reprompt
+                        "My\"Sec\\1", "My\"Sec\\1" // match!
+                ));
+                Manager.PromptIO createPrompt = new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return lineInputs.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return pwInputs.remove();
+                    }
+                };
+                console.processCommand("create db123", createPrompt);
+
+                AppConfig afterCreate = configManager.getConfig();
+                if (!afterCreate.getDatabases().containsKey("db123")) {
+                    throw new AssertionError("db123 was not added to config");
+                }
+                DatabaseConfig created = afterCreate.getDatabases().get("db123");
+                if (created.getPort() != 3315 || !"app_u".equals(created.getUsername())
+                        || !java.util.Arrays.equals("My\"Sec\\1".toCharArray(), created.getPassword())
+                        || !created.isAutoBackup() || created.getBackupInterval() != 12
+                        || created.getMaxLocalBackups() != 5) {
+                    throw new AssertionError("db123 config fields mismatch");
+                }
+
+                // 2. Delete db123 to 7-day trash
+                Path db123Dir = workDir.resolve("databases").resolve("db123");
+                Files.createDirectories(db123Dir);
+                Files.writeString(db123Dir.resolve("dummy.ibd"), "data", StandardCharsets.UTF_8);
+
+                Queue<String> trashInputs = new ArrayDeque<>(List.of("1", "y"));
+                console.processCommand("delete db123", new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return trashInputs.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return "";
+                    }
+                });
+                if (configManager.getConfig().getDatabases().containsKey("db123")) {
+                    throw new AssertionError("db123 still in config after delete");
+                }
+                if (Files.exists(db123Dir) || trashManager.countTrashItems() != 1) {
+                    throw new AssertionError("db123 was not moved to trash/");
+                }
+
+                // 3. Delete example permanently via --force
+                Path exampleDir = workDir.resolve("databases").resolve("example");
+                Files.createDirectories(exampleDir);
+                Files.writeString(exampleDir.resolve("dummy.ibd"), "data", StandardCharsets.UTF_8);
+
+                Queue<String> forceInputs = new ArrayDeque<>(List.of("example"));
+                console.processCommand("delete example --force", new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return forceInputs.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return "";
+                    }
+                });
+                if (configManager.getConfig().getDatabases().containsKey("example")) {
+                    throw new AssertionError("example still in config after --force delete");
+                }
+                if (Files.exists(exampleDir) || trashManager.countTrashItems() != 1) {
+                    throw new AssertionError("example was not permanently deleted without adding to trash/");
+                }
+
+                // 4. External broken config.toml must refuse create/delete without overwriting file
+                Path cfgPath = workDir.resolve("config.toml");
+                String savedValid = Files.readString(cfgPath, StandardCharsets.UTF_8);
+                Files.writeString(cfgPath, "broken = \"unterminated\n", StandardCharsets.UTF_8);
+                console.processCommand("create broken_test", createPrompt);
+                console.processCommand("delete broken_test", createPrompt);
+                if (!Files.readString(cfgPath, StandardCharsets.UTF_8).equals("broken = \"unterminated\n")) {
+                    throw new AssertionError("Broken config.toml was unexpectedly overwritten!");
+                }
+
+                // 5. External valid edit on disk must not hide config diff in currentConfig before reload
+                Files.writeString(cfgPath, savedValid + "\n[database.ext]\nport = 3390\n", StandardCharsets.UTF_8);
+                Queue<String> addAfterExtLines = new ArrayDeque<>(List.of("127.0.0.1", "3391", "root", "n", "n", "n"));
+                Queue<String> addAfterExtPw = new ArrayDeque<>(List.of("pw", "pw"));
+                console.processCommand("create db_after", new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return addAfterExtLines.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return addAfterExtPw.remove();
+                    }
+                });
+                if (!configManager.getConfig().getDatabases().containsKey("db_after")) {
+                    throw new AssertionError("db_after missing from currentConfig");
+                }
+                if (configManager.getConfig().getDatabases().containsKey("ext")) {
+                    throw new AssertionError("Unreloaded external DB 'ext' leaked into currentConfig before reload");
+                }
+            } finally {
+                dbManager.stopAll();
+            }
+        }
+    }
+}

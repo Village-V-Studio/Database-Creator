@@ -1,8 +1,11 @@
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 
 def secure_path(path: Path, is_dir: bool = False) -> None:
@@ -85,8 +88,8 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
     return (tmp_run_dir / file_name).resolve()
 
 
-def write_my_cnf(cnf_path: Path, password: str | None) -> None:
-    """Write a MariaDB client defaults file with escaped quotes, backslashes, and newlines."""
+def format_my_cnf_bytes(password: str | None) -> bytes:
+    """Format a MariaDB client defaults payload in memory with escaped quotes, backslashes, and newlines."""
     lines = ["[client]\n"]
     if password:
         escaped = (
@@ -96,7 +99,46 @@ def write_my_cnf(cnf_path: Path, password: str | None) -> None:
             .replace("\r", "\\r")
         )
         lines.append(f'password="{escaped}"\n')
-    cnf_path.write_text("".join(lines), encoding="utf-8")
+    return "".join(lines).encode("utf-8")
+
+
+@contextmanager
+def mariadb_client_auth(password: str | None, env: dict[str, str]) -> Iterator[tuple[list[str], tuple[int, ...]]]:
+    """Provide MariaDB client auth args without writing plaintext passwords to disk."""
+    if not password:
+        yield ["--no-defaults"], ()
+        return
+
+    if os.name != "nt" and Path("/dev/fd").is_dir():
+        r_fd, w_fd = os.pipe()
+        try:
+            payload = format_my_cnf_bytes(password)
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(w_fd, view[written:])
+        finally:
+            os.close(w_fd)
+        try:
+            yield [f"--defaults-file=/dev/fd/{r_fd}"], (r_fd,)
+        finally:
+            os.close(r_fd)
+        return
+
+    env["MYSQL_PWD"] = password
+    try:
+        yield ["--no-defaults"], ()
+    finally:
+        env.pop("MYSQL_PWD", None)
+
+
+def mysql_native_password_hash(password: str | None) -> str:
+    """Compute MariaDB/MySQL mysql_native_password double-SHA1 hash (*HEX)."""
+    if not password:
+        return ""
+    stage1 = hashlib.sha1(password.encode("utf-8")).digest()
+    stage2 = hashlib.sha1(stage1).hexdigest().upper()
+    return f"*{stage2}"
 
 
 def escape_sql_literal(val: str) -> str:

@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import Dict
 
 try:
-    import pyzipper
+    import pyzipper  # pyright: ignore[reportMissingImports]
     pyzipper.AESZipFile
 except (ImportError, OSError, Exception):
     pyzipper = None
 
 try:
-    import paramiko
+    import paramiko  # pyright: ignore[reportMissingModuleSource,reportMissingImports]
 except ImportError:
     paramiko = None
 
@@ -30,7 +30,7 @@ from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
-from dbc.core.security import create_secure_temp_file, secure_path, write_my_cnf
+from dbc.core.security import create_secure_temp_file, mariadb_client_auth, secure_path
 
 
 # Pure-Python AES-256 S-Box and helpers as universal fallback when neither pyzipper nor libcrypto is found
@@ -459,19 +459,18 @@ class BackupManager:
             zip_archive = self.backups_dir / f"{name}_{date_str}.zip"
             connect_host = DatabaseManager.resolve_connect_host(db_config.ip)
 
-            cnf_path = create_secure_temp_file("dbc_dump_", ".cnf")
             try:
-                write_my_cnf(cnf_path, db_config.password)
                 sql_dump.touch()
                 secure_path(sql_dump, is_dir=False)
 
                 env = os.environ.copy()
                 BinaryManager.configure_library_environment(env, self.db_manager.get_binaries_dir())
-                with open(sql_dump, "wb") as dump_out:
+                with mariadb_client_auth(db_config.password, env) as (auth_args, pass_fds), open(sql_dump, "wb") as dump_out:
+                    run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
                     res = subprocess.run(
                         [
                             str(mysqldump_exe.resolve()),
-                            f"--defaults-file={cnf_path.resolve()}",
+                            *auth_args,
                             "--protocol=tcp",
                             "--single-transaction",
                             "--quick",
@@ -487,6 +486,7 @@ class BackupManager:
                         stdout=dump_out,
                         timeout=300,
                         check=False,
+                        **run_kwargs,
                     )
                 if res.returncode != 0:
                     raise RuntimeError(f"mysqldump failed with exit code {res.returncode}")
@@ -494,8 +494,6 @@ class BackupManager:
                 sql_dump.unlink(missing_ok=True)
                 print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
                 return False
-            finally:
-                cnf_path.unlink(missing_ok=True)
 
             has_password = bool(app_config.password)
             try:

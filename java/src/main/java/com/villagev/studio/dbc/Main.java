@@ -73,8 +73,9 @@ public class Main {
                 config);
         com.villagev.studio.dbc.core.BackupManager backupManager = new com.villagev.studio.dbc.core.BackupManager(
                 dbManager);
+        com.villagev.studio.dbc.core.TrashManager trashManager = new com.villagev.studio.dbc.core.TrashManager();
         com.villagev.studio.dbc.core.Scheduler scheduler = new com.villagev.studio.dbc.core.Scheduler(configManager,
-                backupManager);
+                backupManager, trashManager);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (shuttingDown.compareAndSet(false, true)) {
@@ -96,7 +97,7 @@ public class Main {
         scheduler.start();
 
         com.villagev.studio.dbc.console.Manager consoleManager = new com.villagev.studio.dbc.console.Manager(
-                configManager, dbManager, backupManager);
+                configManager, dbManager, backupManager, trashManager);
         consoleManager.start();
 
         System.out.println("Goodbye!");
