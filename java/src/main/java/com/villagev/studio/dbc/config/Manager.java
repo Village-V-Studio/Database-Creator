@@ -148,6 +148,47 @@ public class Manager {
         }
     }
 
+    public boolean updateDatabase(String name, DatabaseConfig dbConfig) {
+        synchronized (configLock) {
+            try {
+                File configFile = new File(CONFIG_FILE_NAME);
+                if (!configFile.exists()) {
+                    System.err.println("Configuration file " + CONFIG_FILE_NAME + " does not exist.");
+                    return false;
+                }
+                String existing = Files.readString(configFile.toPath(), StandardCharsets.UTF_8);
+                AppConfig parsedExisting = tomlMapper.readValue(existing, AppConfig.class);
+                if (!parsedExisting.getDatabases().containsKey(name)) {
+                    System.err.println("Database '" + name + "' does not exist in " + CONFIG_FILE_NAME + ".");
+                    return false;
+                }
+
+                String section = formatDatabaseToml(name, dbConfig);
+                String updated = replaceDatabaseSectionInToml(existing, name, section);
+
+                AppConfig parsedUpdated = tomlMapper.readValue(updated, AppConfig.class);
+                if (!parsedUpdated.getDatabases().containsKey(name)) {
+                    throw new IOException("Validation failed: updated database '" + name
+                            + "' was not parsed from config.");
+                }
+
+                writeConfigAtomically(configFile.toPath(), updated);
+                if (this.currentConfig == null) {
+                    this.currentConfig = parsedUpdated;
+                } else {
+                    var dbs = new LinkedHashMap<>(this.currentConfig.getDatabases());
+                    dbs.put(name, parsedUpdated.getDatabases().get(name));
+                    this.currentConfig.setDatabases(dbs);
+                }
+                return true;
+            } catch (Exception e) {
+                System.err.println("Failed to update database '" + name + "' in " + CONFIG_FILE_NAME + ": "
+                        + e.getMessage());
+                return false;
+            }
+        }
+    }
+
     public static String formatDatabaseToml(String name, DatabaseConfig db) {
         StringBuilder sb = new StringBuilder();
         sb.append("[database.").append(name).append("]\n");
@@ -161,6 +202,15 @@ public class Manager {
         sb.append("auto-backup = ").append(db.isAutoBackup()).append("\n");
         sb.append("backup-interval = ").append(db.getBackupInterval()).append("\n");
         sb.append("max-local-backups = ").append(db.getMaxLocalBackups()).append("\n");
+        sb.append("allowed-hosts = \"").append(escapeTomlBasicString(db.getAllowedHosts())).append("\"\n");
+        sb.append("ssl = ").append(db.isSsl()).append("\n");
+        sb.append("tls-version = \"").append(escapeTomlBasicString(db.getTlsVersion())).append("\"\n");
+        sb.append("require-secure-transport = ").append(db.isRequireSecureTransport()).append("\n");
+        sb.append("require-x509 = ").append(db.isRequireX509()).append("\n");
+        sb.append("ssl-san = \"").append(escapeTomlBasicString(db.getSslSan())).append("\"\n");
+        sb.append("ssl-ca = \"").append(escapeTomlBasicString(db.getSslCa())).append("\"\n");
+        sb.append("ssl-cert = \"").append(escapeTomlBasicString(db.getSslCert())).append("\"\n");
+        sb.append("ssl-key = \"").append(escapeTomlBasicString(db.getSslKey())).append("\"\n");
         return sb.toString();
     }
 
@@ -176,6 +226,15 @@ public class Manager {
         sb.append("auto-backup = ").append(db.isAutoBackup()).append("\n");
         sb.append("backup-interval = ").append(db.getBackupInterval()).append("\n");
         sb.append("max-local-backups = ").append(db.getMaxLocalBackups()).append("\n");
+        sb.append("allowed-hosts = \"").append(escapeTomlBasicString(db.getAllowedHosts())).append("\"\n");
+        sb.append("ssl = ").append(db.isSsl()).append("\n");
+        sb.append("tls-version = \"").append(escapeTomlBasicString(db.getTlsVersion())).append("\"\n");
+        sb.append("require-secure-transport = ").append(db.isRequireSecureTransport()).append("\n");
+        sb.append("require-x509 = ").append(db.isRequireX509()).append("\n");
+        sb.append("ssl-san = \"").append(escapeTomlBasicString(db.getSslSan())).append("\"\n");
+        sb.append("ssl-ca = \"\"\n");
+        sb.append("ssl-cert = \"\"\n");
+        sb.append("ssl-key = \"\"\n");
         return sb.toString();
     }
 
@@ -216,6 +275,68 @@ public class Manager {
                 }
             }
         }
+    }
+
+    public static String replaceDatabaseSectionInToml(String tomlText, String targetDbName,
+            String replacementSection) {
+        String normalized = tomlText.replace("\r\n", "\n").replace("\r", "\n");
+        String replacement = replacementSection.replace("\r\n", "\n").replace("\r", "\n")
+                .replaceAll("[ \\t\\n]+$", "");
+        String[] replLines = replacement.isEmpty() ? new String[0] : replacement.split("\n", -1);
+        String[] lines = normalized.split("\n", -1);
+        List<String> out = new ArrayList<>(lines.length + replLines.length);
+        boolean skipping = false;
+        boolean replaced = false;
+        int multilineState = 0;
+
+        for (int idx = 0; idx < lines.length; idx++) {
+            if (idx == lines.length - 1 && lines[idx].isEmpty()) {
+                continue;
+            }
+            String line = lines[idx];
+            if (multilineState == 0) {
+                String headerContent = extractTomlTableHeader(line);
+                if (headerContent != null) {
+                    boolean targetHeader = isTargetDatabaseHeader(headerContent, targetDbName);
+                    if (targetHeader) {
+                        if (!replaced) {
+                            for (String rl : replLines) {
+                                out.add(rl);
+                            }
+                            replaced = true;
+                        }
+                        skipping = true;
+                        continue;
+                    } else if (skipping) {
+                        if (!out.isEmpty() && !out.get(out.size() - 1).trim().isEmpty()) {
+                            out.add("");
+                        }
+                        skipping = false;
+                    }
+                }
+            }
+            multilineState = updateMultilineStringState(line, multilineState);
+            if (!skipping) {
+                out.add(line);
+            }
+        }
+
+        if (!replaced && replLines.length > 0) {
+            while (!out.isEmpty() && out.get(out.size() - 1).trim().isEmpty()) {
+                out.remove(out.size() - 1);
+            }
+            if (!out.isEmpty()) {
+                out.add("");
+            }
+            for (String rl : replLines) {
+                out.add(rl);
+            }
+        }
+
+        while (!out.isEmpty() && out.get(out.size() - 1).trim().isEmpty()) {
+            out.remove(out.size() - 1);
+        }
+        return out.isEmpty() ? "" : (String.join("\n", out) + "\n");
     }
 
     public static String removeDatabaseSectionFromToml(String tomlText, String targetDbName) {
@@ -517,7 +638,16 @@ public class Manager {
                 "auto-start = false\n" +
                 "auto-backup = false\n" +
                 "backup-interval = 24\n" +
-                "max-local-backups = 7\n";
+                "max-local-backups = 7\n" +
+                "allowed-hosts = \"\"\n" +
+                "ssl = false\n" +
+                "tls-version = \"TLSv1.3\"\n" +
+                "require-secure-transport = true\n" +
+                "require-x509 = false\n" +
+                "ssl-san = \"\"\n" +
+                "ssl-ca = \"\"\n" +
+                "ssl-cert = \"\"\n" +
+                "ssl-key = \"\"\n";
         try {
             Path path = configFile.toPath();
             if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {

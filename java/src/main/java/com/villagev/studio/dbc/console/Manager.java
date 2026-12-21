@@ -31,6 +31,7 @@ import com.villagev.studio.dbc.config.DatabaseConfig;
 import com.villagev.studio.dbc.core.BackupManager;
 import com.villagev.studio.dbc.core.DatabaseManager;
 import com.villagev.studio.dbc.core.LogManager;
+import com.villagev.studio.dbc.core.TlsManager;
 import com.villagev.studio.dbc.core.TrashManager;
 
 public class Manager {
@@ -175,6 +176,7 @@ public class Manager {
             System.out.println("Commands:");
             System.out.println("  create [name]         - Create a new database interactively");
             System.out.println("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)");
+            System.out.println("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)");
             System.out.println("  enable [name1,name2]  - Start databases");
             System.out.println("  disable [name1,name2] - Stop databases");
             System.out.println("  reload [name1,name2]  - Reload config (and restart DBs)");
@@ -210,6 +212,9 @@ public class Manager {
                 break;
             case "delete":
                 handleDeleteCommand(args, promptIO);
+                break;
+            case "tls":
+                handleTlsCommand(args);
                 break;
             case "enable":
                 for (String name : resolveDbNames(targets, config)) {
@@ -263,15 +268,25 @@ public class Manager {
                             if (dbManager.isRunning(name)) {
                                 dbManager.stopDatabase(name);
                             }
-                        } else if (isDbConfigChanged(config.getDatabases().get(name),
-                                newConfig.getDatabases().get(name))) {
-                            System.out.println("Reloading database: " + name + " (config changed)...");
-                            if (dbManager.isRunning(name)) {
-                                dbManager.stopDatabase(name);
-                            }
-                            dbManager.startDatabase(name, newConfig.getDatabases().get(name));
                         } else {
-                            System.out.println("Database " + name + " config unchanged. Skipping.");
+                            DatabaseConfig baseline = dbManager.isRunning(name)
+                                    ? dbManager.getActiveConfig(name)
+                                    : null;
+                            if (baseline == null) {
+                                baseline = config.getDatabases().get(name);
+                            }
+                            boolean tlsFilesChanged = dbManager.isRunning(name)
+                                    && dbManager.hasActiveTlsFilesChanged(name);
+                            if (isDbConfigChanged(baseline, newConfig.getDatabases().get(name)) || tlsFilesChanged) {
+                                System.out.println("Reloading database: " + name
+                                        + (tlsFilesChanged ? " (TLS certificates changed)..." : " (config changed)..."));
+                                if (dbManager.isRunning(name)) {
+                                    dbManager.stopDatabase(name);
+                                }
+                                dbManager.startDatabase(name, newConfig.getDatabases().get(name));
+                            } else {
+                                System.out.println("Database " + name + " config unchanged. Skipping.");
+                            }
                         }
                     }
                 } else {
@@ -288,11 +303,17 @@ public class Manager {
                         DatabaseConfig newDbConfig = entry.getValue();
                         boolean isRunning = dbManager.isRunning(name);
                         if (newDbConfig.isAutoStart() || isRunning) {
+                            DatabaseConfig baseline = isRunning ? dbManager.getActiveConfig(name) : null;
+                            if (baseline == null) {
+                                baseline = config.getDatabases().get(name);
+                            }
+                            boolean tlsFilesChanged = isRunning && dbManager.hasActiveTlsFilesChanged(name);
                             if (!config.getDatabases().containsKey(name)) {
                                 System.out.println("Starting new database: " + name + "...");
                                 dbManager.startDatabase(name, newDbConfig);
-                            } else if (isDbConfigChanged(config.getDatabases().get(name), newDbConfig)) {
-                                System.out.println("Reloading database: " + name + " (config changed)...");
+                            } else if (isDbConfigChanged(baseline, newDbConfig) || tlsFilesChanged) {
+                                System.out.println("Reloading database: " + name
+                                        + (tlsFilesChanged ? " (TLS certificates changed)..." : " (config changed)..."));
                                 if (isRunning) {
                                     dbManager.stopDatabase(name);
                                 }
@@ -307,17 +328,18 @@ public class Manager {
                 }
                 break;
             case "status":
-                System.out.println("\n-------------------------------------------------------------");
-                System.out.printf("%-20s %-10s %-10s %-15s\n", "Name", "Status", "Port", "Auto-Backup");
-                System.out.println("-------------------------------------------------------------");
+                System.out.println("\n--------------------------------------------------------------------------------");
+                System.out.printf("%-20s %-10s %-8s %-13s %-22s\n", "Name", "Status", "Port", "Auto-Backup", "TLS");
+                System.out.println("--------------------------------------------------------------------------------");
                 for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
                     String name = entry.getKey();
                     DatabaseConfig dbConfig = entry.getValue();
                     String state = dbManager.isRunning(name) ? "[RUNNING]" : "[STOPPED]";
-                    System.out.printf("%-20s %-10s %-10s %-15s\n", name, state, dbConfig.getPort(),
-                            dbConfig.isAutoBackup());
+                    String tlsLabel = formatTlsLabel(dbConfig);
+                    System.out.printf("%-20s %-10s %-8s %-13s %-22s\n", name, state, dbConfig.getPort(),
+                            dbConfig.isAutoBackup(), tlsLabel);
                 }
-                System.out.println("-------------------------------------------------------------");
+                System.out.println("--------------------------------------------------------------------------------");
                 int trashCount = trashManager.countTrashItems();
                 if (trashCount > 0) {
                     System.out.println("Trash: " + trashCount + " deleted database(s) in 'trash/' (auto-deleted after "
@@ -367,14 +389,35 @@ public class Manager {
             }
 
             String ip;
+            String normalizedIp;
             while (true) {
                 String rawIp = promptIO.readLine("IP address [127.0.0.1]: ").trim();
                 ip = rawIp.isEmpty() ? "127.0.0.1" : rawIp;
-                String normalized = DatabaseManager.normalizeBindAddress(ip);
-                if (normalized.matches("^[a-zA-Z0-9.:_-]+$") || normalized.equals("%")) {
+                normalizedIp = DatabaseManager.normalizeBindAddress(ip);
+                if (normalizedIp.matches("^[a-zA-Z0-9.:_-]+$") || normalizedIp.equals("%")) {
                     break;
                 }
                 System.out.println("Invalid IP address or hostname. Please try again.");
+            }
+
+            String allowedHosts = "";
+            if (!DatabaseManager.isLoopbackBindAddress(normalizedIp)) {
+                while (true) {
+                    String rawAllowed = promptIO
+                            .readLine("Allowed client hosts (e.g. 10.0.0.1,192.168.1.%, leave empty for '%'): ")
+                            .trim();
+                    if (rawAllowed.isEmpty()) {
+                        allowedHosts = "";
+                        break;
+                    }
+                    try {
+                        DatabaseManager.parseAllowedHosts(rawAllowed);
+                        allowedHosts = rawAllowed;
+                        break;
+                    } catch (IllegalArgumentException e) {
+                        System.out.println(e.getMessage());
+                    }
+                }
             }
 
             int suggestedPort = suggestFreePort(config, diskConfig);
@@ -487,6 +530,37 @@ public class Manager {
                 }
             }
 
+            String rawSsl = promptIO.readLine("Enable TLS 1.3 encryption? (y/N): ").trim().toLowerCase(Locale.ROOT);
+            boolean sslEnabled = rawSsl.equals("y") || rawSsl.equals("yes");
+            boolean requireX509 = false;
+            String sslSan = "";
+            if (sslEnabled) {
+                String rawMtls = promptIO
+                        .readLine("Require client certificate / mTLS (REQUIRE X509)? (y/N): ")
+                        .trim().toLowerCase(Locale.ROOT);
+                requireX509 = rawMtls.equals("y") || rawMtls.equals("yes");
+                if (requireX509 && username.equalsIgnoreCase("root")) {
+                    System.out.println("[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
+                            + "for internal operations. Consider using a dedicated non-root username for strict mTLS.");
+                }
+                while (true) {
+                    String rawSan = promptIO
+                            .readLine("Extra SANs for remote access (e.g. IP:1.2.3.4,DNS:db.example.com, leave empty for local): ")
+                            .trim();
+                    if (rawSan.isEmpty()) {
+                        sslSan = "";
+                        break;
+                    }
+                    try {
+                        TlsManager.buildServerSans(ip, rawSan);
+                        sslSan = rawSan;
+                        break;
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("Invalid SAN entry: " + e.getMessage());
+                    }
+                }
+            }
+
             DatabaseConfig newDb = new DatabaseConfig();
             newDb.setIp(ip);
             newDb.setPort(port);
@@ -496,13 +570,40 @@ public class Manager {
             newDb.setAutoBackup(autoBackup);
             newDb.setBackupInterval(backupInterval);
             newDb.setMaxLocalBackups(maxLocalBackups);
+            newDb.setAllowedHosts(allowedHosts);
+            newDb.setSsl(sslEnabled);
+            newDb.setTlsVersion("TLSv1.3");
+            newDb.setRequireSecureTransport(true);
+            newDb.setRequireX509(requireX509);
+            newDb.setSslSan(sslSan);
+
+            TlsManager.TlsBundle generatedTls = null;
+            if (sslEnabled) {
+                try {
+                    generatedTls = dbManager.getTlsManager().ensureDatabaseTls(name, newDb);
+                } catch (Exception e) {
+                    System.err.println("[ERROR] Failed to generate TLS certificates: " + e.getMessage());
+                    String fallback = promptIO
+                            .readLine("Continue creating database with TLS disabled? [y/N]: ")
+                            .trim().toLowerCase(Locale.ROOT);
+                    if (!fallback.equals("y") && !fallback.equals("yes")) {
+                        return;
+                    }
+                    newDb.setSsl(false);
+                    newDb.setRequireX509(false);
+                    newDb.setSslSan("");
+                }
+            }
 
             if (!configManager.addDatabase(name, newDb)) {
                 return;
             }
 
             System.out.println("Database '" + name + "' successfully added to config.toml! (IP: " + ip + ", Port: "
-                    + port + ", User: " + username + ")");
+                    + port + ", User: " + username + ", TLS: " + formatTlsLabel(newDb) + ")");
+            if (generatedTls != null && !generatedTls.customCerts()) {
+                printClientCertPaths(generatedTls);
+            }
             String startNow = promptIO.readLine("Start database '" + name + "' now? [Y/n]: ").trim()
                     .toLowerCase(Locale.ROOT);
             if (startNow.isEmpty() || startNow.equals("y") || startNow.equals("yes")) {
@@ -628,6 +729,204 @@ public class Manager {
         }
     }
 
+    private void handleTlsCommand(String[] args) {
+        if (args.length < 2) {
+            System.out.println("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]");
+            return;
+        }
+        boolean rotateSharedClient = false;
+        boolean perDbClient = false;
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < args.length; i++) {
+            String tok = args[i].trim();
+            String lower = tok.toLowerCase(Locale.ROOT);
+            if (lower.equals("--client") || lower.equals("--rotate-client")) {
+                rotateSharedClient = true;
+            } else if (lower.equals("--per-db-client")) {
+                perDbClient = true;
+            } else if (lower.startsWith("-")) {
+                System.out.println("Unknown option '" + tok
+                        + "'. Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]");
+                return;
+            } else {
+                positional.add(tok);
+            }
+        }
+        if (positional.isEmpty() || positional.size() > 2) {
+            System.out.println("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]");
+            return;
+        }
+
+        Set<String> subcommands = Set.of("status", "init", "rotate");
+        String targetArg;
+        String subcmd;
+        if (positional.size() == 1) {
+            if (subcommands.contains(positional.get(0).toLowerCase(Locale.ROOT))) {
+                targetArg = "all";
+                subcmd = positional.get(0).toLowerCase(Locale.ROOT);
+            } else {
+                targetArg = positional.get(0);
+                subcmd = "status";
+            }
+        } else {
+            String p0 = positional.get(0);
+            String p1 = positional.get(1);
+            if (subcommands.contains(p1.toLowerCase(Locale.ROOT))) {
+                targetArg = p0;
+                subcmd = p1.toLowerCase(Locale.ROOT);
+            } else if (subcommands.contains(p0.toLowerCase(Locale.ROOT))) {
+                subcmd = p0.toLowerCase(Locale.ROOT);
+                targetArg = p1;
+            } else {
+                System.out.println("Unknown TLS subcommand '" + p1 + "'. Expected: status, init, or rotate.");
+                return;
+            }
+        }
+
+        AppConfig config = configManager.getConfig();
+        List<String> targetNames;
+        if (targetArg.equalsIgnoreCase("all")) {
+            targetNames = new ArrayList<>(config.getDatabases().keySet());
+            if (targetNames.isEmpty()) {
+                System.out.println("No databases configured in config.toml.");
+                return;
+            }
+        } else {
+            targetNames = resolveDbNames(targetArg, config);
+            if (targetNames.isEmpty()) {
+                return;
+            }
+        }
+
+        TlsManager tlsManager = dbManager.getTlsManager();
+        switch (subcmd) {
+            case "status" -> {
+                for (String name : targetNames) {
+                    DatabaseConfig dbCfg = config.getDatabases().get(name);
+                    TlsManager.TlsStatus st = tlsManager.describeDatabaseTlsStatus(name, dbCfg);
+                    System.out.println("\n[TLS] Database: " + st.dbName());
+                    System.out.println("  Enabled:       " + (st.enabled() ? "YES" : "NO"));
+                    System.out.println("  Mode:          " + (st.customCerts() ? "Custom PEM" : "Managed (Shared Root CA)"));
+                    System.out.println("  TLS Version:   " + st.tlsVersion());
+                    System.out.println("  Require SSL:   " + st.requireSecureTransport());
+                    System.out.println("  Require X509:  " + st.requireX509() + " (mTLS)");
+                    if (st.error() != null) {
+                        System.out.println("  [ERROR]        " + st.error());
+                    }
+                    printCertStatusLine("CA Cert", st.caPath(), st.caInfo());
+                    printCertStatusLine("Server Cert", st.serverCertPath(), st.serverInfo());
+                    System.out.println("  Server Key:    " + formatFileStatus(st.serverKeyPath()));
+                    if (st.serverInfo() != null && !st.serverInfo().sans().isEmpty()) {
+                        System.out.println("  Server SANs:   " + String.join(", ", st.serverInfo().sans()));
+                    } else if (!st.expectedSans().isEmpty()) {
+                        System.out.println("  Expected SANs: " + String.join(", ", st.expectedSans()));
+                    }
+                    if (!st.customCerts()) {
+                        printCertStatusLine("Client Cert", st.clientCertPath(), st.clientInfo());
+                        System.out.println("  Client Key:    " + formatFileStatus(st.clientKeyPath()));
+                    }
+                }
+                System.out.println();
+            }
+            case "init" -> {
+                try {
+                    configManager.peekDiskConfig();
+                } catch (Exception e) {
+                    System.err.println("[ERROR] config.toml currently has syntax errors or cannot be read: "
+                            + e.getMessage());
+                    System.err.println("Please fix or finish saving config.toml before initializing TLS.");
+                    return;
+                }
+                for (String name : targetNames) {
+                    DatabaseConfig updated = config.getDatabases().get(name).copy();
+                    updated.setSsl(true);
+                    try {
+                        TlsManager.TlsBundle bundle = tlsManager.ensureDatabaseTls(name, updated);
+                        if (!configManager.updateDatabase(name, updated)) {
+                            continue;
+                        }
+                        System.out.println("[TLS] Enabled TLS for '" + name + "' (" + bundle.tlsVersion() + ").");
+                        if (!bundle.customCerts()) {
+                            printClientCertPaths(bundle);
+                        }
+                        if (dbManager.isRunning(name)) {
+                            System.out.println("  -> Run 'reload " + name
+                                    + "' to restart the running database with TLS enabled.");
+                        }
+                    } catch (Exception e) {
+                        System.err.println("[ERROR] Failed to initialize TLS for '" + name + "': " + e.getMessage());
+                    }
+                }
+            }
+            case "rotate" -> {
+                int managedRotated = 0;
+                for (String name : targetNames) {
+                    DatabaseConfig dbCfg = config.getDatabases().get(name);
+                    try {
+                        TlsManager.TlsBundle bundle = tlsManager.rotateDatabaseTls(
+                                name, dbCfg, false, perDbClient);
+                        managedRotated++;
+                        if (!bundle.customCerts()) {
+                            printClientCertPaths(bundle);
+                        }
+                        System.out.println("  -> Run 'reload " + name
+                                + "' to apply rotated certificates to the running database.");
+                    } catch (Exception e) {
+                        System.err.println("[ERROR] Failed to rotate TLS certificates for '" + name + "': "
+                                + e.getMessage());
+                    }
+                }
+                if (rotateSharedClient && managedRotated > 0) {
+                    try {
+                        tlsManager.rotateSharedClientCert();
+                        System.out.println("  Shared client cert: " + tlsManager.getSharedClientCertPath());
+                        System.out.println("  Shared client key:  " + tlsManager.getSharedClientKeyPath());
+                    } catch (Exception e) {
+                        System.err.println("[ERROR] Failed to rotate shared client certificate: " + e.getMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    private static void printClientCertPaths(TlsManager.TlsBundle bundle) {
+        System.out.println("  CA cert:     " + bundle.caPath());
+        if (bundle.clientCertPath() != null) {
+            System.out.println("  Client cert: " + bundle.clientCertPath());
+        }
+        if (bundle.clientKeyPath() != null) {
+            System.out.println("  Client key:  " + bundle.clientKeyPath());
+        }
+    }
+
+    private static void printCertStatusLine(String label, Path path, TlsManager.CertInfo info) {
+        String padded = String.format("%-14s ", label + ":");
+        if (path == null) {
+            System.out.println("  " + padded + "(not set)");
+        } else if (info != null) {
+            System.out.println("  " + padded + path + " (expires: " + info.formattedExpiry() + ")");
+        } else if (Files.exists(path)) {
+            System.out.println("  " + padded + path + " (present, could not inspect)");
+        } else {
+            System.out.println("  " + padded + path + " (missing)");
+        }
+    }
+
+    private static String formatFileStatus(Path path) {
+        if (path == null) {
+            return "(not set)";
+        }
+        return Files.exists(path) ? path.toString() : (path + " (missing)");
+    }
+
+    private static String formatTlsLabel(DatabaseConfig db) {
+        if (db == null || !db.isSsl()) {
+            return "OFF";
+        }
+        String ver = db.getTlsVersion();
+        return db.isRequireX509() ? (ver + "+mTLS") : ver;
+    }
+
     private static boolean validateNewDbName(String name, AppConfig config, AppConfig diskConfig) {
         if (name.isEmpty() || !name.matches("^[a-zA-Z0-9_-]+$")) {
             System.out.println("Invalid database name. Only letters, numbers, hyphens, and underscores are allowed.");
@@ -714,6 +1013,24 @@ public class Manager {
             return true;
         if (!Objects.equals(oldDb.getIp(), newDb.getIp()))
             return true;
+        if (!Objects.equals(oldDb.getAllowedHosts(), newDb.getAllowedHosts()))
+            return true;
+        if (oldDb.isSsl() != newDb.isSsl())
+            return true;
+        if (!Objects.equals(oldDb.getTlsVersion(), newDb.getTlsVersion()))
+            return true;
+        if (oldDb.isRequireSecureTransport() != newDb.isRequireSecureTransport())
+            return true;
+        if (oldDb.isRequireX509() != newDb.isRequireX509())
+            return true;
+        if (!Objects.equals(oldDb.getSslSan(), newDb.getSslSan()))
+            return true;
+        if (!Objects.equals(oldDb.getSslCa(), newDb.getSslCa()))
+            return true;
+        if (!Objects.equals(oldDb.getSslCert(), newDb.getSslCert()))
+            return true;
+        if (!Objects.equals(oldDb.getSslKey(), newDb.getSslKey()))
+            return true;
         return false;
     }
 
@@ -722,8 +1039,8 @@ public class Manager {
             int index = line.wordIndex();
             String word = line.word();
             if (index == 0) {
-                String[] actions = { "create", "delete", "enable", "disable", "reload", "backup", "status", "stop",
-                        "help" };
+                String[] actions = { "create", "delete", "tls", "enable", "disable", "reload", "backup", "status",
+                        "stop", "help" };
                 for (String a : actions) {
                     if (a.startsWith(word.toLowerCase(Locale.ROOT)))
                         candidates.add(new Candidate(a));
@@ -731,13 +1048,17 @@ public class Manager {
             } else if (index == 1) {
                 String action = line.words().get(0).toLowerCase(Locale.ROOT);
                 if (action.equals("enable") || action.equals("disable") || action.equals("reload")
-                        || action.equals("backup") || action.equals("delete")) {
+                        || action.equals("backup") || action.equals("delete") || action.equals("tls")) {
                     String prefix = "";
                     String currentWord = word;
                     if (!action.equals("delete") && word.contains(",")) {
                         int lastComma = word.lastIndexOf(',');
                         prefix = word.substring(0, lastComma + 1);
                         currentWord = word.substring(lastComma + 1);
+                    }
+                    if (action.equals("tls") && prefix.isEmpty()
+                            && "all".startsWith(currentWord.toLowerCase(Locale.ROOT))) {
+                        candidates.add(new Candidate("all"));
                     }
                     for (String dbName : configManager.getConfig().getDatabases().keySet()) {
                         if (dbName.toLowerCase(Locale.ROOT).startsWith(currentWord.toLowerCase(Locale.ROOT))) {
@@ -749,6 +1070,21 @@ public class Manager {
                 String action = line.words().get(0).toLowerCase(Locale.ROOT);
                 if (action.equals("delete") && "--force".startsWith(word.toLowerCase(Locale.ROOT))) {
                     candidates.add(new Candidate("--force"));
+                } else if (action.equals("tls")) {
+                    for (String sub : new String[] { "status", "init", "rotate" }) {
+                        if (sub.startsWith(word.toLowerCase(Locale.ROOT))) {
+                            candidates.add(new Candidate(sub));
+                        }
+                    }
+                }
+            } else if (index >= 3) {
+                String action = line.words().get(0).toLowerCase(Locale.ROOT);
+                if (action.equals("tls")) {
+                    for (String flag : new String[] { "--client", "--per-db-client" }) {
+                        if (flag.startsWith(word.toLowerCase(Locale.ROOT))) {
+                            candidates.add(new Candidate(flag));
+                        }
+                    }
                 }
             }
         };

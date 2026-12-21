@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict
 
@@ -20,6 +21,14 @@ from dbc.core.security import (
     resolve_unix_socket_path,
     secure_path,
 )
+from dbc.core.tls_manager import TlsManager
+
+
+@dataclass(frozen=True)
+class ClientTarget:
+    transport_args: list[str]
+    ssl_ca: Path | None
+    verify_server_cert: bool
 
 
 class DatabaseManager:
@@ -29,9 +38,12 @@ class DatabaseManager:
     def __init__(self, app_config: AppConfig | None = None):
         self.active_processes: Dict[str, subprocess.Popen] = {}
         self.active_configs: Dict[str, DatabaseConfig] = {}
+        self.active_ca_paths: Dict[str, Path] = {}
+        self.active_tls_mtimes: Dict[str, tuple[int, int, int]] = {}
         self.databases_dir = Path("databases")
         self.databases_dir.mkdir(parents=True, exist_ok=True)
         secure_path(self.databases_dir, is_dir=True)
+        self.tls_manager = TlsManager(certs_dir=Path("certs"), databases_dir=self.databases_dir)
         self.binaries_dir = BinaryManager.resolve_binaries_dir(Path("mariaDB_binaries"))
         BinaryManager.ensure_binaries(self.binaries_dir)
         self._map_lock = threading.Lock()
@@ -41,6 +53,73 @@ class DatabaseManager:
         self._cleanup_zombies()
         self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name="dbc-watchdog")
         self._watchdog_thread.start()
+
+    def get_active_config(self, name: str) -> DatabaseConfig | None:
+        with self._map_lock:
+            cfg = self.active_configs.get(name)
+            return cfg.copy() if cfg is not None else None
+
+    def get_active_ca_path(self, name: str) -> Path | None:
+        with self._map_lock:
+            return self.active_ca_paths.get(name)
+
+    def _resolve_tls_file_paths(self, name: str, cfg: DatabaseConfig) -> tuple[Path, Path, Path]:
+        if cfg.ssl_ca.strip() or cfg.ssl_cert.strip() or cfg.ssl_key.strip():
+            return (
+                Path(cfg.ssl_ca).resolve(),
+                Path(cfg.ssl_cert).resolve(),
+                Path(cfg.ssl_key).resolve(),
+            )
+        return (
+            self.tls_manager.ca_cert_path,
+            self.tls_manager.get_db_server_cert_path(name),
+            self.tls_manager.get_db_server_key_path(name),
+        )
+
+    @staticmethod
+    def _read_tls_mtimes(paths: tuple[Path, Path, Path]) -> tuple[int, int, int]:
+        vals: list[int] = []
+        for p in paths:
+            try:
+                vals.append(p.stat().st_mtime_ns)
+            except OSError:
+                vals.append(-1)
+        return (vals[0], vals[1], vals[2])
+
+    def has_active_tls_files_changed(self, name: str) -> bool:
+        with self._map_lock:
+            cfg = self.active_configs.get(name)
+            recorded = self.active_tls_mtimes.get(name)
+        if cfg is None or not cfg.ssl or recorded is None:
+            return False
+        current = self._read_tls_mtimes(self._resolve_tls_file_paths(name, cfg))
+        return current != recorded
+
+    def resolve_internal_client_target(
+        self,
+        name: str | None,
+        config: DatabaseConfig,
+        override_ca_path: Path | None = None,
+    ) -> ClientTarget:
+        if not BinaryManager.is_windows() and name:
+            try:
+                socket_file = resolve_unix_socket_path(config.port, name)
+                if socket_file.exists():
+                    return ClientTarget(["--protocol=socket", f"--socket={socket_file}"], None, True)
+            except Exception:
+                pass
+        host = self.resolve_connect_host(config.ip)
+        ca_path: Path | None = None
+        if config.ssl:
+            if override_ca_path is not None:
+                ca_path = override_ca_path
+            elif name and name in self.active_ca_paths:
+                ca_path = self.active_ca_paths[name]
+            elif config.ssl_ca.strip():
+                ca_path = Path(config.ssl_ca).resolve()
+            else:
+                ca_path = self.tls_manager.ca_cert_path
+        return ClientTarget(["--protocol=tcp", "-h", host, f"--port={config.port}"], ca_path, False)
 
     def _get_db_lock(self, name: str) -> threading.RLock:
         with self._map_lock:
@@ -133,7 +212,12 @@ class DatabaseManager:
     def _is_port_open(cls, host: str, port: int, timeout: float = 0.5) -> bool:
         return cls.is_port_open(host, port, timeout)
 
-    def _check_database_responsive_once(self, config: DatabaseConfig) -> bool:
+    def _check_database_responsive_once(
+        self,
+        name: str,
+        config: DatabaseConfig,
+        override_ca_path: Path | None = None,
+    ) -> bool:
         host = self.resolve_connect_host(config.ip)
         ext = ".exe" if BinaryManager.is_windows() else ""
         mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
@@ -143,21 +227,29 @@ class DatabaseManager:
             try:
                 env = os.environ.copy()
                 BinaryManager.configure_library_environment(env, self.binaries_dir)
-                res = subprocess.run(
-                    [
-                        str(mysqladmin.resolve()),
-                        "--connect-timeout=3",
-                        "--protocol=tcp",
-                        "-h", host,
-                        f"--port={config.port}",
-                        "ping",
-                    ],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
+                target = self.resolve_internal_client_target(name, config, override_ca_path)
+                with mariadb_client_auth(
+                    None,
+                    env,
+                    ssl_ca=target.ssl_ca,
+                    ssl_verify_server_cert=target.verify_server_cert,
+                ) as (auth_args, pass_fds):
+                    run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+                    res = subprocess.run(
+                        [
+                            str(mysqladmin.resolve()),
+                            *auth_args,
+                            "--connect-timeout=3",
+                            *target.transport_args,
+                            "ping",
+                        ],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                        **run_kwargs,
+                    )
                 if res.returncode == 0:
                     LogManager.debug(f"Healthcheck ping OK for port {config.port} (via mysqladmin)")
                     return True
@@ -178,12 +270,12 @@ class DatabaseManager:
         proc = self.active_processes.get(name)
         if proc is not None and proc.poll() is not None:
             return False
-        if self._check_database_responsive_once(config):
+        if self._check_database_responsive_once(name, config):
             return True
         time.sleep(1.5)
         if proc is not None and proc.poll() is not None:
             return False
-        return self._check_database_responsive_once(config)
+        return self._check_database_responsive_once(name, config)
 
     def _watchdog_loop(self) -> None:
         while not self._stop_event.wait(30.0):
@@ -339,21 +431,33 @@ class DatabaseManager:
         if not (data_dir / "mysql").is_dir():
             raise RuntimeError(f"Database initialization failed: {res.stderr or res.stdout}")
 
-    def _execute_sql_securely(self, host: str, port: int, sql: str, admin_user: str, password: str | None) -> None:
+    def _execute_sql_securely(
+        self,
+        db_name: str,
+        config: DatabaseConfig,
+        sql: str,
+        admin_user: str,
+        password: str | None,
+        override_ca_path: Path | None = None,
+    ) -> None:
         ext = ".exe" if BinaryManager.is_windows() else ""
         mysql_exe = self.binaries_dir / "bin" / f"mariadb{ext}"
         if not mysql_exe.exists():
             mysql_exe = self.binaries_dir / "bin" / f"mysql{ext}"
 
+        target = self.resolve_internal_client_target(db_name, config, override_ca_path)
         env = os.environ.copy()
         BinaryManager.configure_library_environment(env, self.binaries_dir)
-        with mariadb_client_auth(password, env) as (auth_args, pass_fds):
+        with mariadb_client_auth(
+            password,
+            env,
+            ssl_ca=target.ssl_ca,
+            ssl_verify_server_cert=target.verify_server_cert,
+        ) as (auth_args, pass_fds):
             cmd = [
                 str(mysql_exe.resolve()),
                 *auth_args,
-                "--protocol=tcp",
-                "-h", host,
-                "-P", str(port),
+                *target.transport_args,
                 "-u", admin_user,
                 "-e", sql,
             ]
@@ -371,14 +475,58 @@ class DatabaseManager:
                 raise RuntimeError(f"SQL exited with code {res.returncode}")
 
     @staticmethod
-    def _build_bootstrap_sql(db_name: str, safe_user: str, password: str, clean_bind_ip: str) -> str:
+    def _is_loopback_bind_address(clean_bind_ip: str | None) -> bool:
+        if not clean_bind_ip or not clean_bind_ip.strip():
+            return True
+        lower = clean_bind_ip.strip().lower()
+        return lower in ("localhost", "127.0.0.1", "::1") or lower.startswith("127.")
+
+    @staticmethod
+    def _parse_allowed_hosts(allowed_hosts: str | None) -> list[str]:
+        hosts: list[str] = []
+        if not allowed_hosts or not allowed_hosts.strip():
+            return hosts
+        for raw in allowed_hosts.split(","):
+            host = raw.strip()
+            if not host:
+                continue
+            if host.startswith("[") and host.endswith("]") and len(host) > 2:
+                host = host[1:-1].strip()
+            if len(host) > 255 or not re.fullmatch(r"[a-zA-Z0-9.:_%/-]+", host):
+                raise ValueError(
+                    f"Invalid allowed-hosts entry '{raw.strip()}'. "
+                    "Allowed characters: letters, digits, '.', ':', '_', '%', '/', '-'."
+                )
+            if host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    @classmethod
+    def _build_bootstrap_sql(
+        cls,
+        db_name: str,
+        safe_user: str,
+        password: str,
+        clean_bind_ip: str,
+        ssl: bool = False,
+        require_secure_transport: bool = True,
+        require_x509: bool = False,
+        allowed_hosts: str = "",
+    ) -> str:
         safe_pass = escape_sql_literal(password or "")
         sys_user = getpass.getuser()
         try:
             local_hostname = socket.gethostname()
         except Exception:
             local_hostname = ""
-        grant_host = "%" if clean_bind_ip in ("0.0.0.0", "%", "::") else clean_bind_ip
+
+        configured_allowed = cls._parse_allowed_hosts(allowed_hosts)
+        if configured_allowed:
+            remote_grant_hosts = configured_allowed
+        elif not cls._is_loopback_bind_address(clean_bind_ip):
+            remote_grant_hosts = ["%"]
+        else:
+            remote_grant_hosts = []
 
         # First statement must flush privileges to exit --bootstrap skip-grant-tables mode.
         lines: list[str] = [
@@ -393,6 +541,7 @@ class DatabaseManager:
         if local_hostname and local_hostname not in ("localhost", "127.0.0.1", "::1"):
             lines.append(f"DROP USER IF EXISTS 'root'@'{escape_sql_literal(local_hostname)}';")
         lines.append("DELETE FROM mysql.global_priv WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');")
+        lines.append("DELETE FROM mysql.db WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');")
         if sys_user.lower() != "root" and sys_user.lower() != safe_user.lower():
             esc_sys = escape_sql_literal(sys_user)
             lines.append(f"DROP USER IF EXISTS '{esc_sys}'@'localhost';")
@@ -404,24 +553,47 @@ class DatabaseManager:
             root_hosts.append(clean_bind_ip)
         for h in root_hosts:
             eh = escape_sql_literal(h)
-            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
-            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+            lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}' REQUIRE NONE;")
+            lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}' REQUIRE NONE;")
             lines.append(f"GRANT ALL PRIVILEGES ON *.* TO 'root'@'{eh}' WITH GRANT OPTION;")
 
         if safe_user.lower() == "root":
-            if grant_host == "%":
-                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
-                lines.append(f"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED BY '{safe_pass}';")
-                lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO 'root'@'%';")
+            remote_root_req = "REQUIRE SSL" if (ssl and require_secure_transport) else "REQUIRE NONE"
+            for h in remote_grant_hosts:
+                if h in root_hosts:
+                    continue
+                eh = escape_sql_literal(h)
+                lines.append(f"CREATE USER IF NOT EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}' {remote_root_req};")
+                lines.append(f"ALTER USER IF EXISTS 'root'@'{eh}' IDENTIFIED BY '{safe_pass}' {remote_root_req};")
+                lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO 'root'@'{eh}';")
         else:
+            if ssl and require_x509:
+                app_req_clause = "REQUIRE X509"
+            elif ssl and require_secure_transport:
+                app_req_clause = "REQUIRE SSL"
+            else:
+                app_req_clause = "REQUIRE NONE"
             app_hosts: list[str] = []
-            for h in (grant_host, "127.0.0.1", "localhost", "::1"):
+            for h in (*remote_grant_hosts, "127.0.0.1", "localhost", "::1"):
                 if h not in app_hosts:
                     app_hosts.append(h)
+
+            quoted_hosts = ", ".join(f"'{escape_sql_literal(h)}'" for h in app_hosts)
+            esc_safe_user = escape_sql_literal(safe_user)
+            lines.append(
+                f"DELETE FROM mysql.global_priv WHERE User='{esc_safe_user}' "
+                f"AND Host NOT IN ({quoted_hosts});"
+            )
+            lines.append(
+                f"DELETE FROM mysql.db WHERE User='{esc_safe_user}' "
+                f"AND Host NOT IN ({quoted_hosts});"
+            )
+            lines.append("FLUSH PRIVILEGES;")
+
             for h in app_hosts:
                 eh = escape_sql_literal(h)
-                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
-                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}';")
+                lines.append(f"CREATE USER IF NOT EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}' {app_req_clause};")
+                lines.append(f"ALTER USER IF EXISTS '{safe_user}'@'{eh}' IDENTIFIED BY '{safe_pass}' {app_req_clause};")
                 lines.append(f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{safe_user}'@'{eh}';")
 
         lines.append("FLUSH PRIVILEGES;")
@@ -435,8 +607,21 @@ class DatabaseManager:
         safe_user: str,
         password: str,
         clean_bind_ip: str,
+        ssl: bool = False,
+        require_secure_transport: bool = True,
+        require_x509: bool = False,
+        allowed_hosts: str = "",
     ) -> None:
-        sql = self._build_bootstrap_sql(db_name, safe_user, password, clean_bind_ip)
+        sql = self._build_bootstrap_sql(
+            db_name,
+            safe_user,
+            password,
+            clean_bind_ip,
+            ssl=ssl,
+            require_secure_transport=require_secure_transport,
+            require_x509=require_x509,
+            allowed_hosts=allowed_hosts,
+        )
         cmd = [
             str(mysqld.resolve()),
             "--no-defaults",
@@ -560,6 +745,20 @@ class DatabaseManager:
                 data_dir = self.databases_dir / name
                 self._initialize_datadir_if_needed(data_dir)
 
+                tls_bundle = None
+                tls_mtimes: tuple[int, int, int] | None = None
+                if config.ssl:
+                    if config.require_x509 and safe_user.lower() == "root":
+                        print(
+                            f"[WARNING] Database '{name}' has require-x509 = true with username 'root'. "
+                            "DBC keeps local root usable without X509 for internal operations; "
+                            "use a dedicated non-root username for strict mTLS enforcement."
+                        )
+                    tls_bundle = self.tls_manager.ensure_database_tls(name, config)
+                    tls_mtimes = self._read_tls_mtimes(
+                        (tls_bundle.ca_path, tls_bundle.server_cert_path, tls_bundle.server_key_path)
+                    )
+
                 ext = ".exe" if BinaryManager.is_windows() else ""
                 mysqld = self.binaries_dir / "bin" / f"mariadbd{ext}"
                 if not mysqld.exists():
@@ -567,7 +766,18 @@ class DatabaseManager:
                 if not mysqld.exists():
                     raise FileNotFoundError(f"Could not find mariadbd or mysqld in {self.binaries_dir / 'bin'}")
 
-                self._apply_bootstrap_sql(data_dir, mysqld, name, safe_user, config.password, clean_bind_ip)
+                self._apply_bootstrap_sql(
+                    data_dir,
+                    mysqld,
+                    name,
+                    safe_user,
+                    config.password,
+                    clean_bind_ip,
+                    ssl=config.ssl,
+                    require_secure_transport=config.require_secure_transport,
+                    require_x509=config.require_x509,
+                    allowed_hosts=config.allowed_hosts,
+                )
 
                 pid_file = data_dir / "mysql.pid"
                 err_log_path = self._prepare_error_log(data_dir)
@@ -584,6 +794,14 @@ class DatabaseManager:
                     "--max-connect-errors=1000000",
                     "--console",
                 ]
+                if tls_bundle is not None:
+                    cmd.append(f"--ssl-ca={tls_bundle.ca_path.resolve()}")
+                    cmd.append(f"--ssl-cert={tls_bundle.server_cert_path.resolve()}")
+                    cmd.append(f"--ssl-key={tls_bundle.server_key_path.resolve()}")
+                    cmd.append(f"--tls_version={tls_bundle.tls_version}")
+                    if config.require_secure_transport:
+                        cmd.append("--require_secure_transport=ON")
+
                 if not BinaryManager.is_windows():
                     socket_file = resolve_unix_socket_path(config.port, name)
                     cmd.append(f"--socket={socket_file}")
@@ -606,11 +824,12 @@ class DatabaseManager:
                 finally:
                     err_log_file.close()
 
+                started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
                 started = False
                 for _ in range(60):
                     if proc.poll() is not None:
                         break
-                    if self._check_database_responsive_once(config) and proc.poll() is None:
+                    if self._check_database_responsive_once(name, config, started_ca_path) and proc.poll() is None:
                         started = True
                         break
                     time.sleep(0.5)
@@ -622,7 +841,15 @@ class DatabaseManager:
 
                 with self._map_lock:
                     self.active_processes[name] = proc
-                    self.active_configs[name] = config
+                    self.active_configs[name] = config.copy()
+                    if started_ca_path is not None:
+                        self.active_ca_paths[name] = started_ca_path
+                    else:
+                        self.active_ca_paths.pop(name, None)
+                    if tls_mtimes is not None:
+                        self.active_tls_mtimes[name] = tls_mtimes
+                    else:
+                        self.active_tls_mtimes.pop(name, None)
                 print(f"Database {name} successfully started!")
                 return True
             except Exception as e:
@@ -642,29 +869,34 @@ class DatabaseManager:
                     return
                 proc = self.active_processes.pop(name, None)
                 config = self.active_configs.pop(name, None)
+                ca_path = self.active_ca_paths.pop(name, None)
+                self.active_tls_mtimes.pop(name, None)
             if proc is not None:
                 print(f"Stopping database: {name}...")
                 try:
                     if config is not None and proc.poll() is None:
-                        connect_host = self.resolve_connect_host(config.ip)
                         ext = ".exe" if BinaryManager.is_windows() else ""
                         mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
                         if not mysqladmin.exists():
                             mysqladmin = self.binaries_dir / "bin" / f"mariadb-admin{ext}"
                         if mysqladmin.exists():
                             LogManager.debug(f"Sending graceful shutdown to '{name}' via mysqladmin on port {config.port}")
+                            target = self.resolve_internal_client_target(name, config, ca_path)
                             env = os.environ.copy()
                             BinaryManager.configure_library_environment(env, self.binaries_dir)
-                            with mariadb_client_auth(config.password, env) as (auth_args, pass_fds):
+                            with mariadb_client_auth(
+                                config.password,
+                                env,
+                                ssl_ca=target.ssl_ca,
+                                ssl_verify_server_cert=target.verify_server_cert,
+                            ) as (auth_args, pass_fds):
                                 run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
                                 subprocess.run(
                                     [
                                         str(mysqladmin.resolve()),
                                         *auth_args,
-                                        "--protocol=tcp",
+                                        *target.transport_args,
                                         "-u", "root",
-                                        f"--port={config.port}",
-                                        "-h", connect_host,
                                         "shutdown",
                                     ],
                                     env=env,
@@ -677,11 +909,12 @@ class DatabaseManager:
                         else:
                             try:
                                 self._execute_sql_securely(
-                                    connect_host,
-                                    config.port,
+                                    name,
+                                    config,
                                     "SHUTDOWN;",
                                     "root",
                                     config.password,
+                                    override_ca_path=ca_path,
                                 )
                             except Exception:
                                 pass

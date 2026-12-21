@@ -16,6 +16,7 @@ Setting up isolated databases for multiple applications or microservices typical
 - **Zero Complex Setup:** Run isolated databases out of the box on **Windows, Linux (x86_64 & ARM64), and macOS**.
 - **Process Isolation:** Each database runs as an independent, isolated process on its own port. If one instance encounters issues, other databases remain unaffected.
 - **Self-Healing Watchdog:** An internal watchdog monitors database responsiveness every 30 seconds and automatically recovers failed processes.
+- **Built-in TLS 1.3 & mTLS:** Optional per-database TLS 1.3 encryption and mutual TLS (`REQUIRE X509`) with an auto-managed shared Root CA (`certs/ca.pem`), ready-to-use PKCS#8 client certificates, and automatic SAN updates (uses the system `openssl` CLI, zero native Python dependencies).
 - **Encrypted Multi-Cloud Backups:** Automated and manual logical backups with **AES-256 ZIP encryption**. Supports local retention, Google Drive (via `rclone`), and remote servers via SFTP (built-in JSch in Java; `paramiko`, OpenSSH `sftp`, or `rclone` in Python).
 - **Single TOML Config:** Everything is controlled from a single `config.toml` file with automatic `0600`/ACL security permissions.
 
@@ -55,20 +56,38 @@ auto-start = false
 auto-backup = false
 backup-interval = 24 # in hours
 max-local-backups = 7 # local file retention limit (0 = keep all local backups)
+allowed-hosts = "" # Optional comma-separated MariaDB client hosts (e.g. "10.0.0.1,192.168.1.%"); empty = "%" for non-loopback ip, local-only for loopback
+ssl = false # Enable TLS encryption for this database
+tls-version = "TLSv1.3" # Supports "TLSv1.3" or "TLSv1.2,TLSv1.3"
+require-secure-transport = true # Reject plaintext TCP when ssl = true
+require-x509 = false # mTLS: enforce REQUIRE X509 on non-root username
+ssl-san = "" # Extra SANs, e.g. "IP:203.0.113.10,DNS:db.example.com"
+ssl-ca = "" # Optional custom CA PEM path (empty = auto certs/ca.pem)
+ssl-cert = "" # Optional custom server cert PEM path
+ssl-key = "" # Optional custom server key PEM path
 ```
+
+### 🔐 TLS 1.3 & Mutual TLS (mTLS) Certificate Layout
+When `ssl = true` with empty custom PEM paths, DBC automatically creates and manages certificates with strict `0700`/`0600` (or Windows ACL) permissions using the `openssl` CLI:
+- `certs/ca.pem` & `certs/ca-key.pem` — Shared Root CA (ECDSA P-384, SHA-384, 10 years) reused across all TLS databases.
+- `certs/client/client-cert.pem` & `certs/client/client-key.pem` — Shared mTLS client certificate (unencrypted PKCS#8 PEM, directly compatible with Java/JDBC, Python, and Node.js clients).
+- `databases/<name>/certs/server-cert.pem` & `server-key.pem` — Per-database server certificate (825 days) with SANs for `localhost`, `127.0.0.1`, `::1`, configured `ip`, and extra `ssl-san`. Automatically regenerated if `ip` or `ssl-san` changes.
+
+> **Note:** For strict mTLS (`require-x509 = true`), use a dedicated non-root database `username` (DBC keeps local `root` operable without X509 for internal backups and maintenance). Custom PEM files can also be supplied via `ssl-ca`, `ssl-cert`, and `ssl-key`.
 
 ---
 
 ## 🚀 Interactive Commands
 
 Control running databases via the built-in CLI shell:
-- `create [name]` — Interactively create a new database (prompts for IP, port, username, confirmed password, auto-start/backup) and add it to `config.toml`.
+- `create [name]` — Interactively create a new database (prompts for IP, port, username, confirmed password, auto-start/backup, optional TLS 1.3 & mTLS) and add it to `config.toml`.
 - `delete <name> [--force]` — Stop and remove a database from `config.toml`, moving its data to `trash/` for 7 days (auto-deleted after 7 days) or permanently deleting immediately with `--force` (`-f`).
+- `tls <name|all> <status|init|rotate> [--client] [--per-db-client]` — Inspect TLS/mTLS status and cert expiry/SANs (`status`), generate certs and enable `ssl = true` (`init`), or rotate leaf server certificates while keeping the shared Root CA intact (`rotate`; add `--client` to rotate the shared client cert or `--per-db-client` to issue a dedicated per-DB client cert).
 - `enable [name1,name2]` — Start one or multiple databases (separated by commas).
 - `disable [name1,name2]` — Stop one or multiple databases.
 - `reload [name1,name2]` — Reload configuration and apply changes. If no names provided, applies to all databases.
 - `backup [name1,name2]` — Run a manual backup. Double-tap `backup` within 5 seconds to back up all active databases.
-- `status` — Show the real-time status, port, and auto-backup state of all databases.
+- `status` — Show the real-time status, port, auto-backup, and TLS state of all databases.
 - `stop` — Safely stop all databases and exit (requires double-tap confirmation).
 - `help` — Show available commands.
 

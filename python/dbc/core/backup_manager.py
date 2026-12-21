@@ -457,7 +457,8 @@ class BackupManager:
             date_str = LogManager.now().strftime("%Y-%m-%d_%H-%M-%S")
             sql_dump = self.backups_dir / f"{name}_{date_str}.sql"
             zip_archive = self.backups_dir / f"{name}_{date_str}.zip"
-            connect_host = DatabaseManager.resolve_connect_host(db_config.ip)
+            effective_cfg = self.db_manager.get_active_config(name) or db_config
+            target = self.db_manager.resolve_internal_client_target(name, effective_cfg)
 
             try:
                 sql_dump.touch()
@@ -465,20 +466,23 @@ class BackupManager:
 
                 env = os.environ.copy()
                 BinaryManager.configure_library_environment(env, self.db_manager.get_binaries_dir())
-                with mariadb_client_auth(db_config.password, env) as (auth_args, pass_fds), open(sql_dump, "wb") as dump_out:
+                with mariadb_client_auth(
+                    effective_cfg.password,
+                    env,
+                    ssl_ca=target.ssl_ca,
+                    ssl_verify_server_cert=target.verify_server_cert,
+                ) as (auth_args, pass_fds), open(sql_dump, "wb") as dump_out:
                     run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
                     res = subprocess.run(
                         [
                             str(mysqldump_exe.resolve()),
                             *auth_args,
-                            "--protocol=tcp",
+                            *target.transport_args,
                             "--single-transaction",
                             "--quick",
                             "--routines",
                             "--events",
                             "--triggers",
-                            "-h", connect_host,
-                            "-P", str(db_config.port),
                             "-u", "root",
                             name,
                         ],

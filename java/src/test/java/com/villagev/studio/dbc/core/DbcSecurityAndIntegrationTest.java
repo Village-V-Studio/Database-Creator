@@ -75,6 +75,41 @@ public class DbcSecurityAndIntegrationTest {
         assertEquals(3310, dbCfg.getPort());
         assertTrue(dbCfg.isAutoStart());
         assertEquals(5, dbCfg.getMaxLocalBackups());
+        assertFalse(dbCfg.isSsl());
+        assertEquals("TLSv1.3", dbCfg.getTlsVersion());
+        assertTrue(dbCfg.isRequireSecureTransport());
+        assertFalse(dbCfg.isRequireX509());
+        assertEquals("", dbCfg.getSslSan());
+
+        // TLS round-trip + replace + archive redaction
+        dbCfg.setSsl(true);
+        dbCfg.setTlsVersion("TLSv1.2,TLSv1.3");
+        dbCfg.setRequireSecureTransport(true);
+        dbCfg.setRequireX509(true);
+        dbCfg.setSslSan("IP:203.0.113.10,DNS:db.example.com");
+        dbCfg.setSslCa("/tmp/ca.pem");
+        dbCfg.setSslCert("/tmp/cert.pem");
+        dbCfg.setSslKey("/tmp/key.pem");
+
+        String formatted = com.villagev.studio.dbc.config.Manager.formatDatabaseToml("appdb", dbCfg);
+        String replaced = com.villagev.studio.dbc.config.Manager.replaceDatabaseSectionInToml(toml, "appdb", formatted);
+        AppConfig reparsed = mapper.readValue(replaced, AppConfig.class);
+        DatabaseConfig reparsedDb = reparsed.getDatabases().get("appdb");
+        assertTrue(reparsedDb.isSsl());
+        assertEquals("TLSv1.2,TLSv1.3", reparsedDb.getTlsVersion());
+        assertTrue(reparsedDb.isRequireX509());
+        assertEquals("IP:203.0.113.10,DNS:db.example.com", reparsedDb.getSslSan());
+        assertEquals("/tmp/ca.pem", reparsedDb.getSslCa());
+        assertEquals("/tmp/cert.pem", reparsedDb.getSslCert());
+        assertEquals("/tmp/key.pem", reparsedDb.getSslKey());
+
+        String archived = com.villagev.studio.dbc.config.Manager.formatDatabaseArchiveToml("appdb", dbCfg);
+        assertTrue(archived.contains("ssl = true"));
+        assertTrue(archived.contains("require-x509 = true"));
+        assertTrue(archived.contains("ssl-san = \"IP:203.0.113.10,DNS:db.example.com\""));
+        assertTrue(archived.contains("ssl-key = \"\""));
+        assertFalse(archived.contains("/tmp/key.pem"));
+        assertFalse(archived.contains("db_secret"));
     }
 
     @Test
@@ -86,6 +121,13 @@ public class DbcSecurityAndIntegrationTest {
         assertEquals("[client]\npassword=\"a\\\"b\\\\c\\nd\\re\"\n", content);
         assertEquals(2, content.split("\n").length);
 
+        Path cnfSsl = tempDir.resolve("test_ssl.cnf");
+        Path fakeCa = tempDir.resolve("ca.pem");
+        SecurityUtils.writeMyCnf(cnfSsl, pw, fakeCa, false);
+        String sslCnfContent = Files.readString(cnfSsl);
+        assertTrue(sslCnfContent.contains("ssl-ca=\""));
+        assertTrue(sslCnfContent.contains("ssl-verify-server-cert=0\n"));
+
         StringBuilder sql = new StringBuilder();
         SecurityUtils.appendSqlEscaped(sql, "x'y\\z\n1\r2\0".toCharArray());
         assertEquals("x''y\\\\z\\n1\\r2\\0", sql.toString());
@@ -94,8 +136,135 @@ public class DbcSecurityAndIntegrationTest {
         DatabaseManager.writeBootstrapSql(bootstrapSql, "mydb", "app_u", "Sec'ret\\1".toCharArray(), "127.0.0.1");
         String bootstrapText = bootstrapSql.toString();
         assertTrue(bootstrapText.startsWith("FLUSH PRIVILEGES;\n"));
-        assertTrue(bootstrapText.contains("IDENTIFIED BY 'Sec''ret\\\\1';\n"));
+        assertTrue(bootstrapText.contains("IDENTIFIED BY 'Sec''ret\\\\1' REQUIRE NONE;\n"));
         assertFalse(bootstrapText.contains("IDENTIFIED VIA mysql_native_password"));
+
+        StringBuilder mtlsSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(mtlsSql, "mydb", "app_u", "Sec'ret\\1".toCharArray(), "127.0.0.1",
+                true, true, true);
+        String mtlsText = mtlsSql.toString();
+        assertTrue(mtlsText.contains("'root'@'localhost' IDENTIFIED BY 'Sec''ret\\\\1' REQUIRE NONE;"));
+        assertTrue(mtlsText.contains("'app_u'@'127.0.0.1' IDENTIFIED BY 'Sec''ret\\\\1' REQUIRE X509;"));
+
+        StringBuilder sslOnlySql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(sslOnlySql, "mydb", "app_u", "Sec'ret\\1".toCharArray(), "127.0.0.1",
+                true, true, false);
+        assertTrue(sslOnlySql.toString().contains("'app_u'@'127.0.0.1' IDENTIFIED BY 'Sec''ret\\\\1' REQUIRE SSL;"));
+        assertFalse(sslOnlySql.toString().contains("'app_u'@'%'"));
+
+        // Non-loopback bind IP (e.g. WireGuard / LAN) automatically grants '%' when allowed-hosts is empty
+        StringBuilder lanSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(lanSql, "mydb", "app_u", "pw".toCharArray(), "10.0.0.2",
+                true, true, true, "");
+        assertTrue(lanSql.toString().contains("'app_u'@'%' IDENTIFIED BY 'pw' REQUIRE X509;"));
+
+        // Explicit allowed-hosts grants only listed hosts (+ local) and revokes stale hosts
+        StringBuilder restrictedSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(restrictedSql, "mydb", "app_u", "pw".toCharArray(), "10.0.0.2",
+                true, true, true, "10.0.0.1,192.168.1.%");
+        String restrictedText = restrictedSql.toString();
+        assertTrue(restrictedText.contains("'app_u'@'10.0.0.1' IDENTIFIED BY 'pw' REQUIRE X509;"));
+        assertTrue(restrictedText.contains("'app_u'@'192.168.1.%' IDENTIFIED BY 'pw' REQUIRE X509;"));
+        assertFalse(restrictedText.contains("'app_u'@'%'"));
+        assertTrue(restrictedText.contains("DELETE FROM mysql.global_priv WHERE User='app_u' AND Host NOT IN ("));
+        assertTrue(restrictedText.contains("DELETE FROM mysql.db WHERE User='app_u' AND Host NOT IN ("));
+    }
+
+    @Test
+    void testTlsManagerCertGenerationSanUpdatePermissionsAndSymlinkRefusal(@TempDir Path tempDir) throws Exception {
+        TlsManager tm = new TlsManager(tempDir.resolve("certs"), tempDir.resolve("databases"));
+        DatabaseConfig cfg = new DatabaseConfig();
+        cfg.setIp("127.0.0.1");
+        cfg.setSsl(true);
+        cfg.setTlsVersion("TLSv1.3");
+        cfg.setRequireX509(true);
+        cfg.setSslSan("IP:203.0.113.10,DNS:db.example.com");
+
+        assertThrows(IllegalArgumentException.class, () -> TlsManager.validateTlsVersion("TLSv1.0"));
+        assertEquals("TLSv1.2,TLSv1.3", TlsManager.validateTlsVersion("tlsv1.2, TLSv1.3"));
+
+        TlsManager.TlsBundle bundle1 = tm.ensureDatabaseTls("alpha", cfg);
+        assertTrue(Files.isRegularFile(bundle1.caPath()));
+        assertTrue(Files.isRegularFile(bundle1.clientCertPath()));
+        assertTrue(Files.isRegularFile(bundle1.clientKeyPath()));
+        assertTrue(Files.isRegularFile(bundle1.serverCertPath()));
+        assertTrue(Files.isRegularFile(bundle1.serverKeyPath()));
+
+        String clientKeyPem = Files.readString(bundle1.clientKeyPath());
+        assertTrue(clientKeyPem.startsWith("-----BEGIN PRIVATE KEY-----"), "Client key must be PKCS#8 PEM");
+
+        if (bundle1.clientKeyPath().getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Set<PosixFilePermission> expected = Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+            assertEquals(expected, Files.getPosixFilePermissions(tm.getCaKeyPath()));
+            assertEquals(expected, Files.getPosixFilePermissions(bundle1.clientKeyPath()));
+            assertEquals(expected, Files.getPosixFilePermissions(bundle1.serverKeyPath()));
+        }
+
+        TlsManager.CertInfo srvInfo = TlsManager.inspectCertificate(bundle1.serverCertPath());
+        assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("DNS", "localhost")));
+        assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "127.0.0.1")));
+        assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "::1")));
+        assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "203.0.113.10")));
+        assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("DNS", "db.example.com")));
+
+        // Calling again with unchanged SANs must NOT regenerate server-cert.pem (verifies ::1 canonicalization)
+        String srvBefore = Files.readString(bundle1.serverCertPath());
+        String caBefore = Files.readString(bundle1.caPath());
+        tm.ensureDatabaseTls("alpha", cfg);
+        assertEquals(srvBefore, Files.readString(bundle1.serverCertPath()));
+        assertEquals(caBefore, Files.readString(bundle1.caPath()));
+
+        // Updating ssl-san must automatically regenerate server-cert.pem while preserving ca.pem
+        cfg.setSslSan("IP:203.0.113.20,DNS:db2.example.com");
+        tm.ensureDatabaseTls("alpha", cfg);
+        String srvAfter = Files.readString(bundle1.serverCertPath());
+        assertNotEquals(srvBefore, srvAfter);
+        assertEquals(caBefore, Files.readString(bundle1.caPath()));
+        TlsManager.CertInfo srvInfo2 = TlsManager.inspectCertificate(bundle1.serverCertPath());
+        assertTrue(srvInfo2.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "203.0.113.20")));
+        assertTrue(srvInfo2.canonicalSans().contains(TlsManager.canonicalizeSan("DNS", "db2.example.com")));
+
+        // Rotation preserves Root CA and creates optional per-DB client cert
+        TlsManager.TlsBundle rotated = tm.rotateDatabaseTls("alpha", cfg, false, true);
+        assertEquals(caBefore, Files.readString(rotated.caPath()));
+        assertTrue(Files.isRegularFile(tm.getDbClientCertPath("alpha")));
+
+        // Key-certificate mismatch detection & automatic recovery
+        assertTrue(TlsManager.keyMatchesCertificate(bundle1.serverKeyPath(), bundle1.serverCertPath()));
+        Files.copy(bundle1.clientKeyPath(), bundle1.serverKeyPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertFalse(TlsManager.keyMatchesCertificate(bundle1.serverKeyPath(), bundle1.serverCertPath()));
+        tm.ensureDatabaseTls("alpha", cfg);
+        assertTrue(TlsManager.keyMatchesCertificate(bundle1.serverKeyPath(), bundle1.serverCertPath()));
+
+        // Shared client cert standalone rotation preserves CA
+        String sharedClientBefore = Files.readString(tm.getSharedClientCertPath());
+        tm.rotateSharedClientCert();
+        assertNotEquals(sharedClientBefore, Files.readString(tm.getSharedClientCertPath()));
+        assertEquals(caBefore, Files.readString(tm.getCaCertPath()));
+        assertTrue(TlsManager.keyMatchesCertificate(tm.getSharedClientKeyPath(), tm.getSharedClientCertPath()));
+
+        // Corrupted/empty Root CA triggers automatic CA + server + shared & per-DB client recovery
+        String dbClientBefore = Files.readString(tm.getDbClientCertPath("alpha"));
+        Files.writeString(tm.getCaCertPath(), "");
+        TlsManager.TlsBundle recovered = tm.ensureDatabaseTls("alpha", cfg);
+        assertNotEquals(caBefore, Files.readString(tm.getCaCertPath()));
+        assertNotEquals(dbClientBefore, Files.readString(tm.getDbClientCertPath("alpha")));
+        assertEquals(tm.getDbClientCertPath("alpha"), recovered.clientCertPath());
+        assertTrue(TlsManager.keyMatchesCertificate(tm.getCaKeyPath(), tm.getCaCertPath()));
+        assertTrue(TlsManager.keyMatchesCertificate(bundle1.serverKeyPath(), bundle1.serverCertPath()));
+        assertTrue(TlsManager.keyMatchesCertificate(tm.getDbClientKeyPath("alpha"), tm.getDbClientCertPath("alpha")));
+
+        // Symlink refusal for custom PEM paths
+        if (!BinaryManager.isWindows()) {
+            Path link = tempDir.resolve("ca-link.pem");
+            Files.createSymbolicLink(link, bundle1.caPath());
+            DatabaseConfig symCfg = new DatabaseConfig();
+            symCfg.setSsl(true);
+            symCfg.setSslCa(link.toString());
+            symCfg.setSslCert(bundle1.serverCertPath().toString());
+            symCfg.setSslKey(bundle1.serverKeyPath().toString());
+            assertThrows(SecurityException.class, () -> tm.ensureDatabaseTls("alpha", symCfg));
+        }
     }
 
     @Test
@@ -268,8 +437,145 @@ public class DbcSecurityAndIntegrationTest {
                         || Files.exists(crashDir.resolve("mysql").resolve("broken_partial.txt"))) {
                     throw new AssertionError("Crash recovery marker or partial file remained after recovery");
                 }
+                dbManager.stopDatabase("crashtest");
+
+                // 8. End-to-end TLS 1.3 + mTLS (REQUIRE X509) verification
+                DatabaseConfig tlsCfg = new DatabaseConfig();
+                tlsCfg.setIp("127.0.0.1");
+                tlsCfg.setPort(freePort);
+                tlsCfg.setUsername("app_mtls");
+                tlsCfg.setPassword("MtlsPass!2026".toCharArray());
+                tlsCfg.setSsl(true);
+                tlsCfg.setTlsVersion("TLSv1.3");
+                tlsCfg.setRequireSecureTransport(true);
+                tlsCfg.setRequireX509(true);
+
+                if (!dbManager.startDatabase("mtlsdb", tlsCfg)) {
+                    throw new AssertionError("Failed to start TLS 1.3 + mTLS database");
+                }
+                Path caPem = dbManager.getTlsManager().getCaCertPath();
+                Path clientCert = dbManager.getTlsManager().getSharedClientCertPath();
+                Path clientKey = dbManager.getTlsManager().getSharedClientKeyPath();
+
+                // 8a. Plain TCP (--skip-ssl) must be rejected
+                int plainRc = runMysqlWithArgs(mysqlExe, dbManager.getBinariesDir(), freePort, "app_mtls",
+                        "MtlsPass!2026".toCharArray(), "SELECT 1;", "--skip-ssl");
+                if (plainRc == 0) {
+                    throw new AssertionError("Plaintext TCP connection succeeded with require_secure_transport=ON");
+                }
+
+                // 8b. TLS without client cert must be rejected (REQUIRE X509)
+                int noCertRc = runMysqlWithArgs(mysqlExe, dbManager.getBinariesDir(), freePort, "app_mtls",
+                        "MtlsPass!2026".toCharArray(), "SELECT 1;", "--ssl-ca=" + caPem);
+                if (noCertRc == 0) {
+                    throw new AssertionError("TLS connection without client cert succeeded with REQUIRE X509");
+                }
+
+                // 8c. mTLS with CA + client cert + client key must succeed with TLSv1.3
+                String sslStatus = runMysqlCaptureWithArgs(mysqlExe, dbManager.getBinariesDir(), freePort, "app_mtls",
+                        "MtlsPass!2026".toCharArray(), "SHOW STATUS LIKE 'Ssl_version';",
+                        "--ssl-ca=" + caPem, "--ssl-cert=" + clientCert, "--ssl-key=" + clientKey);
+                if (!sslStatus.contains("TLSv1.3")) {
+                    throw new AssertionError("Expected TLSv1.3 session, got: " + sslStatus);
+                }
+
+                // 8d. Logical backup of running TLS+mTLS database must succeed
+                if (!backupManager.runBackup("mtlsdb", tlsCfg, appCfg, true)) {
+                    throw new AssertionError("Backup of TLS 1.3 + mTLS database failed");
+                }
+
+                // 8e. TCP + ssl-ca dump path (Windows simulation) must succeed
+                File dumpExe = new File(new File(dbManager.getBinariesDir(), "bin"), "mariadb-dump" + ext);
+                if (!dumpExe.exists()) {
+                    dumpExe = new File(new File(dbManager.getBinariesDir(), "bin"), "mysqldump" + ext);
+                }
+                Path tcpCnf = SecurityUtils.createSecureTempFile("test_tcp_tls_", ".cnf");
+                try {
+                    SecurityUtils.writeMyCnf(tcpCnf, "MtlsPass!2026".toCharArray(), caPem, false);
+                    ProcessBuilder dumpPb = new ProcessBuilder(
+                            dumpExe.getAbsolutePath(),
+                            "--defaults-file=" + tcpCnf.toAbsolutePath(),
+                            "--protocol=tcp", "-h", "127.0.0.1", "-P", String.valueOf(freePort),
+                            "-u", "root", "mtlsdb");
+                    BinaryManager.configureLibraryEnvironment(dumpPb.environment(), dbManager.getBinariesDir());
+                    dumpPb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                    dumpPb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                    Process dp = dumpPb.start();
+                    if (!dp.waitFor(15, TimeUnit.SECONDS) || dp.exitValue() != 0) {
+                        throw new AssertionError("TCP+TLS root dump failed");
+                    }
+                } finally {
+                    Files.deleteIfExists(tcpCnf);
+                }
+
+                dbManager.stopDatabase("mtlsdb");
+                if (dbManager.isRunning("mtlsdb")) {
+                    throw new AssertionError("mtlsdb is still running after stopDatabase");
+                }
             } finally {
                 dbManager.stopAll();
+            }
+        }
+
+        private static int runMysqlWithArgs(File mysqlExe, File binariesDir, int port, String user, char[] pw,
+                String sql, String... extraArgs) throws Exception {
+            Path cnf = SecurityUtils.createSecureTempFile("test_cli_", ".cnf");
+            try {
+                SecurityUtils.writeMyCnf(cnf, pw);
+                java.util.List<String> cmd = new java.util.ArrayList<>();
+                cmd.add(mysqlExe.getAbsolutePath());
+                cmd.add("--defaults-file=" + cnf.toAbsolutePath());
+                cmd.add("--protocol=tcp");
+                cmd.add("-h");
+                cmd.add("127.0.0.1");
+                cmd.add("-P");
+                cmd.add(String.valueOf(port));
+                cmd.add("-u");
+                cmd.add(user);
+                java.util.Collections.addAll(cmd, extraArgs);
+                cmd.add("-e");
+                cmd.add(sql);
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                Process p = pb.start();
+                if (!p.waitFor(15, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                    return -1;
+                }
+                return p.exitValue();
+            } finally {
+                Files.deleteIfExists(cnf);
+            }
+        }
+
+        private static String runMysqlCaptureWithArgs(File mysqlExe, File binariesDir, int port, String user, char[] pw,
+                String sql, String... extraArgs) throws Exception {
+            Path cnf = SecurityUtils.createSecureTempFile("test_cli_", ".cnf");
+            try {
+                SecurityUtils.writeMyCnf(cnf, pw);
+                java.util.List<String> cmd = new java.util.ArrayList<>();
+                cmd.add(mysqlExe.getAbsolutePath());
+                cmd.add("--defaults-file=" + cnf.toAbsolutePath());
+                cmd.add("--protocol=tcp");
+                cmd.add("-h");
+                cmd.add("127.0.0.1");
+                cmd.add("-P");
+                cmd.add(String.valueOf(port));
+                cmd.add("-u");
+                cmd.add(user);
+                java.util.Collections.addAll(cmd, extraArgs);
+                cmd.add("-e");
+                cmd.add(sql);
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
+                Process p = pb.start();
+                byte[] out = p.getInputStream().readAllBytes();
+                p.waitFor(15, TimeUnit.SECONDS);
+                return new String(out, java.nio.charset.StandardCharsets.UTF_8);
+            } finally {
+                Files.deleteIfExists(cnf);
             }
         }
 

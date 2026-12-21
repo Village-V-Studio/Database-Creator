@@ -43,6 +43,36 @@ class DatabaseConfig:
     auto_backup: bool = False
     backup_interval: int = 24
     max_local_backups: int = 7
+    allowed_hosts: str = ""
+    ssl: bool = False
+    tls_version: str = "TLSv1.3"
+    require_secure_transport: bool = True
+    require_x509: bool = False
+    ssl_san: str = ""
+    ssl_ca: str = ""
+    ssl_cert: str = ""
+    ssl_key: str = ""
+
+    def copy(self) -> "DatabaseConfig":
+        return DatabaseConfig(
+            ip=self.ip,
+            port=self.port,
+            username=self.username,
+            password=self.password,
+            auto_start=self.auto_start,
+            auto_backup=self.auto_backup,
+            backup_interval=self.backup_interval,
+            max_local_backups=self.max_local_backups,
+            allowed_hosts=self.allowed_hosts,
+            ssl=self.ssl,
+            tls_version=self.tls_version,
+            require_secure_transport=self.require_secure_transport,
+            require_x509=self.require_x509,
+            ssl_san=self.ssl_san,
+            ssl_ca=self.ssl_ca,
+            ssl_cert=self.ssl_cert,
+            ssl_key=self.ssl_key,
+        )
 
 
 @dataclass
@@ -86,6 +116,15 @@ auto-start = false
 auto-backup = false
 backup-interval = 24
 max-local-backups = 7
+allowed-hosts = ""
+ssl = false
+tls-version = "TLSv1.3"
+require-secure-transport = true
+require-x509 = false
+ssl-san = ""
+ssl-ca = ""
+ssl-cert = ""
+ssl-key = ""
 """
 
 
@@ -140,6 +179,15 @@ def format_database_toml(name: str, db: DatabaseConfig) -> str:
         f"auto-backup = {'true' if db.auto_backup else 'false'}\n"
         f"backup-interval = {max(1, db.backup_interval)}\n"
         f"max-local-backups = {db.max_local_backups}\n"
+        f'allowed-hosts = "{_escape_toml_basic_string(db.allowed_hosts)}"\n'
+        f"ssl = {'true' if db.ssl else 'false'}\n"
+        f'tls-version = "{_escape_toml_basic_string(db.tls_version or "TLSv1.3")}"\n'
+        f"require-secure-transport = {'true' if db.require_secure_transport else 'false'}\n"
+        f"require-x509 = {'true' if db.require_x509 else 'false'}\n"
+        f'ssl-san = "{_escape_toml_basic_string(db.ssl_san)}"\n'
+        f'ssl-ca = "{_escape_toml_basic_string(db.ssl_ca)}"\n'
+        f'ssl-cert = "{_escape_toml_basic_string(db.ssl_cert)}"\n'
+        f'ssl-key = "{_escape_toml_basic_string(db.ssl_key)}"\n'
     )
 
 
@@ -155,6 +203,15 @@ def format_database_archive_toml(name: str, db: DatabaseConfig) -> str:
         f"auto-backup = {'true' if db.auto_backup else 'false'}\n"
         f"backup-interval = {max(1, db.backup_interval)}\n"
         f"max-local-backups = {db.max_local_backups}\n"
+        f'allowed-hosts = "{_escape_toml_basic_string(db.allowed_hosts)}"\n'
+        f"ssl = {'true' if db.ssl else 'false'}\n"
+        f'tls-version = "{_escape_toml_basic_string(db.tls_version or "TLSv1.3")}"\n'
+        f"require-secure-transport = {'true' if db.require_secure_transport else 'false'}\n"
+        f"require-x509 = {'true' if db.require_x509 else 'false'}\n"
+        f'ssl-san = "{_escape_toml_basic_string(db.ssl_san)}"\n'
+        'ssl-ca = ""\n'
+        'ssl-cert = ""\n'
+        'ssl-key = ""\n'
     )
 
 
@@ -299,6 +356,49 @@ def _update_multiline_string_state(line: str, state: int) -> int:
     return state
 
 
+def replace_database_section_in_toml(toml_text: str, target_db_name: str, replacement_section: str) -> str:
+    normalized = toml_text.replace("\r\n", "\n").replace("\r", "\n")
+    replacement = replacement_section.replace("\r\n", "\n").replace("\r", "\n").rstrip(" \t\n")
+    repl_lines = replacement.split("\n") if replacement else []
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    out: list[str] = []
+    skipping = False
+    replaced = False
+    multiline_state = 0
+
+    for line in lines:
+        if multiline_state == 0:
+            header = _extract_toml_table_header(line)
+            if header is not None:
+                if _is_target_database_header(header, target_db_name):
+                    if not replaced:
+                        out.extend(repl_lines)
+                        replaced = True
+                    skipping = True
+                    continue
+                if skipping:
+                    if out and out[-1].strip():
+                        out.append("")
+                    skipping = False
+        multiline_state = _update_multiline_string_state(line, multiline_state)
+        if not skipping:
+            out.append(line)
+
+    if not replaced and repl_lines:
+        while out and not out[-1].strip():
+            out.pop()
+        if out:
+            out.append("")
+        out.extend(repl_lines)
+
+    while out and not out[-1].strip():
+        out.pop()
+    return ("\n".join(out) + "\n") if out else ""
+
+
 def remove_database_section_from_toml(toml_text: str, target_db_name: str) -> str:
     normalized = toml_text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
@@ -385,6 +485,15 @@ class ConfigManager:
                     auto_backup=_parse_bool(db_val.get("auto-backup"), False),
                     backup_interval=db_interval,
                     max_local_backups=int(db_val.get("max-local-backups", 7)),
+                    allowed_hosts=str(db_val.get("allowed-hosts", "")).strip(),
+                    ssl=_parse_bool(db_val.get("ssl"), False),
+                    tls_version=str(db_val.get("tls-version", "TLSv1.3")).strip() or "TLSv1.3",
+                    require_secure_transport=_parse_bool(db_val.get("require-secure-transport"), True),
+                    require_x509=_parse_bool(db_val.get("require-x509"), False),
+                    ssl_san=str(db_val.get("ssl-san", "")).strip(),
+                    ssl_ca=str(db_val.get("ssl-ca", "")).strip(),
+                    ssl_cert=str(db_val.get("ssl-cert", "")).strip(),
+                    ssl_key=str(db_val.get("ssl-key", "")).strip(),
                 )
 
         return AppConfig(
@@ -454,6 +563,36 @@ class ConfigManager:
                 return True
             except Exception as e:
                 print(f"Failed to add database '{name}' to {self.CONFIG_FILE_NAME}: {e}", file=sys.stderr)
+                return False
+
+    def update_database(self, name: str, db_config: DatabaseConfig) -> bool:
+        with self._lock:
+            try:
+                config_file = Path(self.CONFIG_FILE_NAME)
+                if not config_file.exists():
+                    print(f"Configuration file {self.CONFIG_FILE_NAME} does not exist.", file=sys.stderr)
+                    return False
+                existing = config_file.read_text(encoding="utf-8")
+                parsed_existing = self._parse_raw_toml(existing)
+                if name not in parsed_existing.databases:
+                    print(f"Database '{name}' does not exist in {self.CONFIG_FILE_NAME}.", file=sys.stderr)
+                    return False
+
+                section = format_database_toml(name, db_config)
+                updated = replace_database_section_in_toml(existing, name, section)
+
+                parsed_updated = self._parse_raw_toml(updated)
+                if name not in parsed_updated.databases:
+                    raise RuntimeError(f"Validation failed: updated database '{name}' was not parsed from config.")
+
+                self._write_config_atomically(config_file, updated)
+                if self.current_config is None:
+                    self.current_config = parsed_updated
+                else:
+                    self.current_config.databases[name] = parsed_updated.databases[name]
+                return True
+            except Exception as e:
+                print(f"Failed to update database '{name}' in {self.CONFIG_FILE_NAME}: {e}", file=sys.stderr)
                 return False
 
     def remove_database(self, name: str) -> bool:

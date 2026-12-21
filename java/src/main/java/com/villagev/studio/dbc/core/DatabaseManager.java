@@ -29,16 +29,22 @@ import com.villagev.studio.dbc.config.AppConfig;
 import com.villagev.studio.dbc.config.DatabaseConfig;
 
 public class DatabaseManager {
+    public record ClientTarget(List<String> transportArgs, Path sslCa, boolean verifyServerCert) {
+    }
+
     private static final long MAX_ERROR_LOG_BYTES = 10L * 1024L * 1024L;
     public static final String INIT_MARKER_NAME = ".dbc_initializing";
 
     private final Map<String, Process> activeProcesses = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> activeConfigs = new ConcurrentHashMap<>();
+    private final Map<String, Path> activeCaPaths = new ConcurrentHashMap<>();
+    private final Map<String, List<Long>> activeTlsMtimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> dbLocks = new ConcurrentHashMap<>();
     private final Object portCheckLock = new Object();
     private final Map<Integer, String> startingPorts = new ConcurrentHashMap<>();
     private final File databasesDir = new File("databases");
     private final File binariesDir;
+    private final TlsManager tlsManager;
     private final ScheduledExecutorService watchdogExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "dbc-watchdog");
         t.setDaemon(true);
@@ -51,6 +57,7 @@ public class DatabaseManager {
             databasesDir.mkdirs();
         }
         SecurityUtils.secureDirectory(databasesDir.toPath());
+        this.tlsManager = new TlsManager(Path.of("certs"), databasesDir.toPath());
         this.binariesDir = BinaryManager.resolveBinariesDir(new File("mariaDB_binaries"));
         BinaryManager.ensureBinaries(this.binariesDir);
         cleanupZombies();
@@ -127,7 +134,87 @@ public class DatabaseManager {
         }
     }
 
-    private boolean checkDatabaseResponsiveOnce(DatabaseConfig config) {
+    public TlsManager getTlsManager() {
+        return tlsManager;
+    }
+
+    public DatabaseConfig getActiveConfig(String name) {
+        DatabaseConfig cfg = activeConfigs.get(name);
+        return cfg != null ? cfg.copy() : null;
+    }
+
+    public Path getActiveCaPath(String name) {
+        return activeCaPaths.get(name);
+    }
+
+    public boolean hasActiveTlsFilesChanged(String name) {
+        List<Long> recorded = activeTlsMtimes.get(name);
+        DatabaseConfig cfg = activeConfigs.get(name);
+        if (cfg == null || !cfg.isSsl() || recorded == null || recorded.size() != 3) {
+            return false;
+        }
+        List<Long> current = readTlsMtimes(resolveTlsFilePaths(name, cfg));
+        return !recorded.equals(current);
+    }
+
+    private List<Path> resolveTlsFilePaths(String name, DatabaseConfig cfg) {
+        if (!cfg.getSslCa().isBlank() || !cfg.getSslCert().isBlank() || !cfg.getSslKey().isBlank()) {
+            return List.of(
+                    Path.of(cfg.getSslCa()).toAbsolutePath().normalize(),
+                    Path.of(cfg.getSslCert()).toAbsolutePath().normalize(),
+                    Path.of(cfg.getSslKey()).toAbsolutePath().normalize());
+        }
+        return List.of(
+                tlsManager.getCaCertPath(),
+                tlsManager.getDbServerCertPath(name),
+                tlsManager.getDbServerKeyPath(name));
+    }
+
+    private static List<Long> readTlsMtimes(List<Path> paths) {
+        List<Long> out = new ArrayList<>(paths.size());
+        for (Path p : paths) {
+            try {
+                out.add(Files.getLastModifiedTime(p).toMillis());
+            } catch (IOException e) {
+                out.add(-1L);
+            }
+        }
+        return out;
+    }
+
+    public ClientTarget resolveInternalClientTarget(String name, DatabaseConfig config, Path overrideCaPath) {
+        if (!BinaryManager.isWindows() && name != null && !name.isBlank()) {
+            try {
+                Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+                if (Files.exists(socketPath)) {
+                    return new ClientTarget(
+                            List.of("--protocol=socket", "--socket=" + socketPath.toAbsolutePath()),
+                            null,
+                            true);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        String host = resolveConnectHost(config.getIp());
+        Path caPath = null;
+        if (config.isSsl()) {
+            if (overrideCaPath != null) {
+                caPath = overrideCaPath;
+            } else if (activeCaPaths.containsKey(name)) {
+                caPath = activeCaPaths.get(name);
+            } else if (!config.getSslCa().isBlank()) {
+                caPath = Path.of(config.getSslCa()).toAbsolutePath().normalize();
+            } else {
+                caPath = tlsManager.getCaCertPath();
+            }
+        }
+        return new ClientTarget(
+                List.of("--protocol=tcp", "-h", host, "--port=" + config.getPort()),
+                caPath,
+                false);
+    }
+
+    private boolean checkDatabaseResponsiveOnce(String name, DatabaseConfig config, Path overrideCaPath) {
         String host = resolveConnectHost(config.getIp());
         String osExt = BinaryManager.isWindows() ? ".exe" : "";
         File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
@@ -135,14 +222,22 @@ public class DatabaseManager {
             mysqladmin = new File(new File(binariesDir, "bin"), "mariadb-admin" + osExt);
         }
         if (mysqladmin.exists()) {
+            Path myCnf = null;
             try {
-                ProcessBuilder pb = new ProcessBuilder(
-                        mysqladmin.getAbsolutePath(),
-                        "--connect-timeout=3",
-                        "--protocol=tcp",
-                        "-h", host,
-                        "--port=" + config.getPort(),
-                        "ping");
+                ClientTarget target = resolveInternalClientTarget(name, config, overrideCaPath);
+                List<String> cmd = new ArrayList<>();
+                cmd.add(mysqladmin.getAbsolutePath());
+                if (target.sslCa() != null) {
+                    myCnf = SecurityUtils.createSecureTempFile("dbc_ping_", ".cnf");
+                    SecurityUtils.writeMyCnf(myCnf, null, target.sslCa(), target.verifyServerCert());
+                    cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
+                } else {
+                    cmd.add("--no-defaults");
+                }
+                cmd.add("--connect-timeout=3");
+                cmd.addAll(target.transportArgs());
+                cmd.add("ping");
+                ProcessBuilder pb = new ProcessBuilder(cmd);
                 BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
                 pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
                 pb.redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -157,6 +252,13 @@ public class DatabaseManager {
                     return true;
                 }
             } catch (Exception ignored) {
+            } finally {
+                if (myCnf != null) {
+                    try {
+                        Files.deleteIfExists(myCnf);
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         }
         try (Socket socket = new Socket()) {
@@ -179,7 +281,7 @@ public class DatabaseManager {
         if (proc != null && !proc.isAlive()) {
             return false;
         }
-        if (checkDatabaseResponsiveOnce(config)) {
+        if (checkDatabaseResponsiveOnce(name, config, null)) {
             return true;
         }
         try {
@@ -191,7 +293,7 @@ public class DatabaseManager {
         if (proc != null && !proc.isAlive()) {
             return false;
         }
-        return checkDatabaseResponsiveOnce(config);
+        return checkDatabaseResponsiveOnce(name, config, null);
     }
 
     private void startWatchdog() {
@@ -403,8 +505,8 @@ public class DatabaseManager {
         }
     }
 
-    private void executeSqlSecurely(String host, int port, String sql, String adminUser, char[] password)
-            throws Exception {
+    private void executeSqlSecurely(String dbName, DatabaseConfig config, String sql, String adminUser,
+            char[] password, Path overrideCaPath) throws Exception {
         String osExt = BinaryManager.isWindows() ? ".exe" : "";
         File mysqlExe = new File(new File(binariesDir, "bin"), "mariadb" + osExt);
         if (!mysqlExe.exists()) {
@@ -413,17 +515,14 @@ public class DatabaseManager {
         if (!mysqlExe.exists()) {
             throw new IllegalStateException("Could not find mariadb/mysql client binary in " + binariesDir);
         }
+        ClientTarget target = resolveInternalClientTarget(dbName, config, overrideCaPath);
         Path myCnf = SecurityUtils.createSecureTempFile("dbc_sql_", ".cnf");
         try {
-            SecurityUtils.writeMyCnf(myCnf, password);
+            SecurityUtils.writeMyCnf(myCnf, password, target.sslCa(), target.verifyServerCert());
             List<String> cmd = new ArrayList<>();
             cmd.add(mysqlExe.getAbsolutePath());
             cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
-            cmd.add("--protocol=tcp");
-            cmd.add("-h");
-            cmd.add(host);
-            cmd.add("-P");
-            cmd.add(String.valueOf(port));
+            cmd.addAll(target.transportArgs());
             cmd.add("-u");
             cmd.add(adminUser);
             cmd.add("-e");
@@ -447,8 +546,52 @@ public class DatabaseManager {
         }
     }
 
+    public static boolean isLoopbackBindAddress(String cleanBindIp) {
+        if (cleanBindIp == null || cleanBindIp.isBlank()) {
+            return true;
+        }
+        String lower = cleanBindIp.trim().toLowerCase(Locale.ROOT);
+        return lower.equals("localhost") || lower.equals("127.0.0.1") || lower.equals("::1")
+                || lower.startsWith("127.");
+    }
+
+    public static List<String> parseAllowedHosts(String allowedHosts) {
+        List<String> hosts = new ArrayList<>();
+        if (allowedHosts == null || allowedHosts.isBlank()) {
+            return hosts;
+        }
+        for (String raw : allowedHosts.split(",")) {
+            String host = raw.trim();
+            if (host.isEmpty()) {
+                continue;
+            }
+            if (host.startsWith("[") && host.endsWith("]") && host.length() > 2) {
+                host = host.substring(1, host.length() - 1).trim();
+            }
+            if (host.length() > 255 || !host.matches("^[a-zA-Z0-9.:_%/-]+$")) {
+                throw new IllegalArgumentException(
+                        "Invalid allowed-hosts entry '" + raw.trim()
+                                + "'. Allowed characters: letters, digits, '.', ':', '_', '%', '/', '-'.");
+            }
+            if (!hosts.contains(host)) {
+                hosts.add(host);
+            }
+        }
+        return hosts;
+    }
+
     static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp)
             throws IOException {
+        writeBootstrapSql(out, dbName, safeUser, password, cleanBindIp, false, true, false, "");
+    }
+
+    static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp,
+            boolean ssl, boolean requireSecureTransport, boolean requireX509) throws IOException {
+        writeBootstrapSql(out, dbName, safeUser, password, cleanBindIp, ssl, requireSecureTransport, requireX509, "");
+    }
+
+    static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp,
+            boolean ssl, boolean requireSecureTransport, boolean requireX509, String allowedHosts) throws IOException {
         char[] safePassword = (password != null) ? password : new char[0];
         String sysUser = System.getProperty("user.name", "root");
         String localHostname = "";
@@ -456,9 +599,16 @@ public class DatabaseManager {
             localHostname = InetAddress.getLocalHost().getHostName();
         } catch (Exception ignored) {
         }
-        String grantHost = (cleanBindIp.equals("0.0.0.0") || cleanBindIp.equals("%") || cleanBindIp.equals("::"))
-                ? "%"
-                : cleanBindIp;
+
+        List<String> configuredAllowed = parseAllowedHosts(allowedHosts);
+        List<String> remoteGrantHosts;
+        if (!configuredAllowed.isEmpty()) {
+            remoteGrantHosts = configuredAllowed;
+        } else if (!isLoopbackBindAddress(cleanBindIp)) {
+            remoteGrantHosts = List.of("%");
+        } else {
+            remoteGrantHosts = List.of();
+        }
 
         // First statement must flush privileges to exit --bootstrap skip-grant-tables mode.
         out.append("FLUSH PRIVILEGES;\n");
@@ -483,6 +633,7 @@ public class DatabaseManager {
             out.append("';\n");
         }
         out.append("DELETE FROM mysql.global_priv WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');\n");
+        out.append("DELETE FROM mysql.db WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');\n");
         if (!sysUser.equalsIgnoreCase("root") && !sysUser.equalsIgnoreCase(safeUser)) {
             out.append("DROP USER IF EXISTS '");
             SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
@@ -501,27 +652,65 @@ public class DatabaseManager {
             rootAdminHosts.add(cleanBindIp);
         }
         for (String h : rootAdminHosts) {
-            writeUserCredentials(out, "root", h, safePassword);
+            writeUserCredentials(out, "root", h, safePassword, "REQUIRE NONE");
             out.append("GRANT ALL PRIVILEGES ON *.* TO 'root'@'");
             SecurityUtils.appendSqlEscaped(out, h.toCharArray());
             out.append("' WITH GRANT OPTION;\n");
         }
 
         if (safeUser.equalsIgnoreCase("root")) {
-            if (grantHost.equals("%")) {
-                writeUserCredentials(out, "root", "%", safePassword);
+            String remoteRootReq = (ssl && requireSecureTransport) ? "REQUIRE SSL" : "REQUIRE NONE";
+            for (String h : remoteGrantHosts) {
+                if (rootAdminHosts.contains(h)) {
+                    continue;
+                }
+                writeUserCredentials(out, "root", h, safePassword, remoteRootReq);
                 out.append("GRANT ALL PRIVILEGES ON `");
                 out.append(dbName);
-                out.append("`.* TO 'root'@'%';\n");
+                out.append("`.* TO 'root'@'");
+                SecurityUtils.appendSqlEscaped(out, h.toCharArray());
+                out.append("';\n");
             }
         } else {
-            Set<String> appHosts = new LinkedHashSet<>();
-            appHosts.add(grantHost);
+            String appReqClause;
+            if (ssl && requireX509) {
+                appReqClause = "REQUIRE X509";
+            } else if (ssl && requireSecureTransport) {
+                appReqClause = "REQUIRE SSL";
+            } else {
+                appReqClause = "REQUIRE NONE";
+            }
+            Set<String> appHosts = new LinkedHashSet<>(remoteGrantHosts);
             appHosts.add("127.0.0.1");
             appHosts.add("localhost");
             appHosts.add("::1");
+
+            // Revoke stale hosts for safeUser when allowed-hosts is narrowed or switched back to loopback
+            StringBuilder hostInClause = new StringBuilder();
+            boolean firstHost = true;
             for (String h : appHosts) {
-                writeUserCredentials(out, safeUser, h, safePassword);
+                if (!firstHost) {
+                    hostInClause.append(", ");
+                }
+                firstHost = false;
+                hostInClause.append("'");
+                SecurityUtils.appendSqlEscaped(hostInClause, h.toCharArray());
+                hostInClause.append("'");
+            }
+            out.append("DELETE FROM mysql.global_priv WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, safeUser.toCharArray());
+            out.append("' AND Host NOT IN (");
+            out.append(hostInClause);
+            out.append(");\n");
+            out.append("DELETE FROM mysql.db WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, safeUser.toCharArray());
+            out.append("' AND Host NOT IN (");
+            out.append(hostInClause);
+            out.append(");\n");
+            out.append("FLUSH PRIVILEGES;\n");
+
+            for (String h : appHosts) {
+                writeUserCredentials(out, safeUser, h, safePassword, appReqClause);
                 out.append("GRANT ALL PRIVILEGES ON `");
                 out.append(dbName);
                 out.append("`.* TO '");
@@ -535,7 +724,8 @@ public class DatabaseManager {
     }
 
     private void applyBootstrapSql(
-            File dataDir, File mysqld, String dbName, String safeUser, char[] password, String cleanBindIp)
+            File dataDir, File mysqld, String dbName, String safeUser, char[] password, String cleanBindIp,
+            boolean ssl, boolean requireSecureTransport, boolean requireX509, String allowedHosts)
             throws IOException, InterruptedException {
         List<String> cmd = List.of(
                 mysqld.getAbsolutePath(),
@@ -568,7 +758,8 @@ public class DatabaseManager {
 
         try (BufferedWriter w = new BufferedWriter(
                 new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
-            writeBootstrapSql(w, dbName, safeUser, password, cleanBindIp);
+            writeBootstrapSql(w, dbName, safeUser, password, cleanBindIp, ssl, requireSecureTransport, requireX509,
+                    allowedHosts);
         }
 
         boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
@@ -587,15 +778,17 @@ public class DatabaseManager {
         }
     }
 
-    private static void writeUserCredentials(Appendable out, String user, String host, char[] password)
-            throws IOException {
+    private static void writeUserCredentials(Appendable out, String user, String host, char[] password,
+            String requireClause) throws IOException {
         out.append("CREATE USER IF NOT EXISTS '");
         out.append(user);
         out.append("'@'");
         SecurityUtils.appendSqlEscaped(out, host.toCharArray());
         out.append("' IDENTIFIED BY '");
         SecurityUtils.appendSqlEscaped(out, password);
-        out.append("';\n");
+        out.append("' ");
+        out.append(requireClause);
+        out.append(";\n");
 
         out.append("ALTER USER IF EXISTS '");
         out.append(user);
@@ -603,7 +796,9 @@ public class DatabaseManager {
         SecurityUtils.appendSqlEscaped(out, host.toCharArray());
         out.append("' IDENTIFIED BY '");
         SecurityUtils.appendSqlEscaped(out, password);
-        out.append("';\n");
+        out.append("' ");
+        out.append(requireClause);
+        out.append(";\n");
     }
 
     private File prepareErrorLogFile(File dataDir) {
@@ -734,6 +929,20 @@ public class DatabaseManager {
                 File dataDir = new File(databasesDir, name);
                 initializeDataDirIfNeeded(dataDir);
 
+                TlsManager.TlsBundle tlsBundle = null;
+                List<Long> tlsMtimes = null;
+                if (config.isSsl()) {
+                    if (config.isRequireX509() && safeUser.equalsIgnoreCase("root")) {
+                        System.out.println("[WARNING] Database '" + name
+                                + "' has require-x509 = true with username 'root'. "
+                                + "DBC keeps local root usable without X509 for internal operations; "
+                                + "use a dedicated non-root username for strict mTLS enforcement.");
+                    }
+                    tlsBundle = tlsManager.ensureDatabaseTls(name, config);
+                    tlsMtimes = readTlsMtimes(List.of(
+                            tlsBundle.caPath(), tlsBundle.serverCertPath(), tlsBundle.serverKeyPath()));
+                }
+
                 String ext = BinaryManager.isWindows() ? ".exe" : "";
                 File binDir = new File(binariesDir, "bin");
                 File mysqld = new File(binDir, "mariadbd" + ext);
@@ -744,7 +953,9 @@ public class DatabaseManager {
                     throw new IllegalStateException("Could not find mariadbd or mysqld in " + binDir.getAbsolutePath());
                 }
 
-                applyBootstrapSql(dataDir, mysqld, name, safeUser, config.getPassword(), cleanBindIp);
+                applyBootstrapSql(dataDir, mysqld, name, safeUser, config.getPassword(), cleanBindIp,
+                        config.isSsl(), config.isRequireSecureTransport(), config.isRequireX509(),
+                        config.getAllowedHosts());
 
                 File pidFile = new File(dataDir, "mysql.pid");
                 File errLogFile = prepareErrorLogFile(dataDir);
@@ -760,6 +971,16 @@ public class DatabaseManager {
                 cmd.add("--max_allowed_packet=64M");
                 cmd.add("--max-connect-errors=1000000");
                 cmd.add("--console");
+
+                if (tlsBundle != null) {
+                    cmd.add("--ssl-ca=" + tlsBundle.caPath().toAbsolutePath());
+                    cmd.add("--ssl-cert=" + tlsBundle.serverCertPath().toAbsolutePath());
+                    cmd.add("--ssl-key=" + tlsBundle.serverKeyPath().toAbsolutePath());
+                    cmd.add("--tls_version=" + tlsBundle.tlsVersion());
+                    if (config.isRequireSecureTransport()) {
+                        cmd.add("--require_secure_transport=ON");
+                    }
+                }
 
                 if (!BinaryManager.isWindows()) {
                     Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
@@ -778,12 +999,13 @@ public class DatabaseManager {
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
 
+                Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
                 boolean started = false;
                 for (int i = 0; i < 60; i++) {
                     if (!proc.isAlive()) {
                         break;
                     }
-                    if (checkDatabaseResponsiveOnce(config) && proc.isAlive()) {
+                    if (checkDatabaseResponsiveOnce(name, config, startedCaPath) && proc.isAlive()) {
                         started = true;
                         break;
                     }
@@ -800,7 +1022,17 @@ public class DatabaseManager {
 
                 synchronized (portCheckLock) {
                     activeProcesses.put(name, proc);
-                    activeConfigs.put(name, config);
+                    activeConfigs.put(name, config.copy());
+                    if (startedCaPath != null) {
+                        activeCaPaths.put(name, startedCaPath);
+                    } else {
+                        activeCaPaths.remove(name);
+                    }
+                    if (tlsMtimes != null) {
+                        activeTlsMtimes.put(name, tlsMtimes);
+                    } else {
+                        activeTlsMtimes.remove(name);
+                    }
                 }
                 System.out.println("Database " + name + " successfully started!");
                 return true;
@@ -820,6 +1052,7 @@ public class DatabaseManager {
         synchronized (dbLock) {
             Process proc;
             DatabaseConfig config;
+            Path caPath;
             synchronized (portCheckLock) {
                 if (!activeProcesses.containsKey(name)) {
                     System.out.println("Database " + name + " is not running (already stopped).");
@@ -827,31 +1060,34 @@ public class DatabaseManager {
                 }
                 proc = activeProcesses.remove(name);
                 config = activeConfigs.remove(name);
+                caPath = activeCaPaths.remove(name);
+                activeTlsMtimes.remove(name);
             }
             if (proc != null) {
                 try {
                     System.out.println("Stopping database: " + name + "...");
                     if (config != null && proc.isAlive()) {
-                        String connectHost = resolveConnectHost(config.getIp());
                         String osExt = BinaryManager.isWindows() ? ".exe" : "";
                         File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
                         if (!mysqladmin.exists()) {
                             mysqladmin = new File(new File(binariesDir, "bin"), "mariadb-admin" + osExt);
                         }
                         if (mysqladmin.exists()) {
+                            ClientTarget target = resolveInternalClientTarget(name, config, caPath);
                             Path myCnf = SecurityUtils.createSecureTempFile("myadmin_", ".cnf");
                             try {
-                                SecurityUtils.writeMyCnf(myCnf, config.getPassword());
+                                SecurityUtils.writeMyCnf(myCnf, config.getPassword(), target.sslCa(),
+                                        target.verifyServerCert());
                                 LogManager.debug("Sending graceful shutdown to '" + name + "' via mysqladmin on port "
                                         + config.getPort());
-                                ProcessBuilder pb = new ProcessBuilder(
-                                        mysqladmin.getAbsolutePath(),
-                                        "--defaults-file=" + myCnf.toAbsolutePath(),
-                                        "--protocol=tcp",
-                                        "-u", "root",
-                                        "--port=" + config.getPort(),
-                                        "-h", connectHost,
-                                        "shutdown");
+                                List<String> cmd = new ArrayList<>();
+                                cmd.add(mysqladmin.getAbsolutePath());
+                                cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
+                                cmd.addAll(target.transportArgs());
+                                cmd.add("-u");
+                                cmd.add("root");
+                                cmd.add("shutdown");
+                                ProcessBuilder pb = new ProcessBuilder(cmd);
                                 BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
                                 pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
                                 pb.redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -864,8 +1100,7 @@ public class DatabaseManager {
                             }
                         } else {
                             try {
-                                executeSqlSecurely(connectHost, config.getPort(), "SHUTDOWN;",
-                                        "root", config.getPassword());
+                                executeSqlSecurely(name, config, "SHUTDOWN;", "root", config.getPassword(), caPath);
                             } catch (Exception ignored) {
                             }
                         }

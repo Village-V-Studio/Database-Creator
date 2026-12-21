@@ -10,13 +10,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dbc.config.manager import (
+    AppConfig,
     ConfigManager,
     DatabaseConfig,
     _parse_bool,
+    format_database_archive_toml,
+    format_database_toml,
     remove_database_section_from_toml,
+    replace_database_section_in_toml,
 )
 from dbc.console.manager import ConsoleManager
 from dbc.core.backup_manager import (
+    BackupManager,
     _aes256_encrypt_block,
     _aes256_expand_key,
     _winzip_aes256_ctr_crypt,
@@ -30,6 +35,7 @@ from dbc.core.security import (
     format_my_cnf_bytes,
     mariadb_client_auth,
 )
+from dbc.core.tls_manager import TlsManager
 from dbc.core.trash_manager import DeleteOutcome, TrashManager
 
 
@@ -158,7 +164,7 @@ class TestDBC(unittest.TestCase):
 
         sql_text = DatabaseManager._build_bootstrap_sql("mydb", "app_u", "SecretClear'Pass99!", "127.0.0.1")
         self.assertTrue(sql_text.startswith("FLUSH PRIVILEGES;\n"))
-        self.assertIn("IDENTIFIED BY 'SecretClear''Pass99!';", sql_text)
+        self.assertIn("IDENTIFIED BY 'SecretClear''Pass99!' REQUIRE NONE;", sql_text)
         self.assertNotIn("IDENTIFIED VIA mysql_native_password", sql_text)
 
     def test_zip_slip_and_sha256_verification(self):
@@ -304,7 +310,7 @@ class TestDBC(unittest.TestCase):
                 tm = TrashManager(Path(tmp) / "databases", Path(tmp) / "trash")
 
                 # 1. Interactive create db123 (port conflict retry + password mismatch retry)
-                line_answers = iter(["127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n"])
+                line_answers = iter(["127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n", "n"])
                 pw_answers = iter(["PassA", "PassB", 'My"Sec\\1', 'My"Sec\\1'])
                 console = ConsoleManager(
                     cm,
@@ -362,13 +368,49 @@ class TestDBC(unittest.TestCase):
 
                     # 5. External valid edit on disk does not leak unreloaded DBs into current_config before reload
                     cfg_file.write_text(valid_text + "\n[database.ext]\nport = 3390\n", encoding="utf-8")
-                    ext_lines = iter(["127.0.0.1", "3391", "root", "n", "n", "n"])
+                    ext_lines = iter(["127.0.0.1", "3391", "root", "n", "n", "n", "n"])
                     ext_pws = iter(["pw", "pw"])
                     console._custom_prompt_fn = lambda _: next(ext_lines)
                     console._custom_password_fn = lambda _: next(ext_pws)
                     console._process_command("create db_after")
                     self.assertIn("db_after", cm.get_config().databases)
                     self.assertNotIn("ext", cm.get_config().databases)
+
+                    # 6. Interactive create with non-loopback IP + allowed-hosts + TLS 1.3 + mTLS + extra SAN, then tls status/init/rotate
+                    dummy_db.tls_manager = TlsManager(Path(tmp) / "certs", Path(tmp) / "databases")
+                    tls_lines = iter([
+                        "10.0.0.2",
+                        "10.0.0.1",
+                        "3392",
+                        "app_tls",
+                        "n",
+                        "n",
+                        "y",
+                        "y",
+                        "IP:203.0.113.10,DNS:db.example.com",
+                        "n",
+                    ])
+                    tls_pws = iter(["TlsPass!1", "TlsPass!1"])
+                    console._custom_prompt_fn = lambda _: next(tls_lines)
+                    console._custom_password_fn = lambda _: next(tls_pws)
+                    console._process_command("create tlsdb")
+                    tls_cfg = cm.get_config().databases["tlsdb"]
+                    self.assertEqual("10.0.0.2", tls_cfg.ip)
+                    self.assertEqual("10.0.0.1", tls_cfg.allowed_hosts)
+                    self.assertTrue(tls_cfg.ssl)
+                    self.assertTrue(tls_cfg.require_x509)
+                    self.assertEqual("IP:203.0.113.10,DNS:db.example.com", tls_cfg.ssl_san)
+                    self.assertTrue((Path(tmp) / "certs" / "ca.pem").is_file())
+                    self.assertTrue((Path(tmp) / "certs" / "client" / "client-cert.pem").is_file())
+                    self.assertTrue((Path(tmp) / "certs" / "client" / "client-key.pem").is_file())
+
+                    console._process_command("tls tlsdb status")
+                    console._process_command("tls db_after init")
+                    self.assertTrue(cm.get_config().databases["db_after"].ssl)
+                    ca_before = (Path(tmp) / "certs" / "ca.pem").read_text(encoding="utf-8")
+                    console._process_command("tls tlsdb rotate --per-db-client")
+                    self.assertEqual(ca_before, (Path(tmp) / "certs" / "ca.pem").read_text(encoding="utf-8"))
+                    self.assertTrue((Path(tmp) / "databases" / "tlsdb" / "certs" / "client-cert.pem").is_file())
                 finally:
                     console.manual_backup_executor.shutdown(wait=False, cancel_futures=True)
             finally:
@@ -396,6 +438,283 @@ class TestDBC(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertFalse((mysql_dir / "broken_partial.txt").exists())
             self.assertTrue((mysql_dir / "fresh.frm").exists())
+
+    def test_tls_config_roundtrip_and_bootstrap_sql(self):
+        cfg = DatabaseConfig(
+            ip="127.0.0.1",
+            port=3310,
+            username="app_user",
+            password="db_secret_value",
+            ssl=True,
+            tls_version="TLSv1.2,TLSv1.3",
+            require_secure_transport=True,
+            require_x509=True,
+            ssl_san="IP:203.0.113.10,DNS:db.example.com",
+            ssl_ca="/tmp/ca.pem",
+            ssl_cert="/tmp/cert.pem",
+            ssl_key="/tmp/key.pem",
+        )
+        base_toml = '[database.appdb]\nip = "127.0.0.1"\nport = 3310\nssl = false\n'
+        updated = replace_database_section_in_toml(base_toml, "appdb", format_database_toml("appdb", cfg))
+        parsed = ConfigManager._parse_raw_toml(updated)
+        db = parsed.databases["appdb"]
+        self.assertTrue(db.ssl)
+        self.assertEqual("TLSv1.2,TLSv1.3", db.tls_version)
+        self.assertTrue(db.require_x509)
+        self.assertEqual("IP:203.0.113.10,DNS:db.example.com", db.ssl_san)
+        self.assertEqual("/tmp/ca.pem", db.ssl_ca)
+        self.assertEqual("/tmp/cert.pem", db.ssl_cert)
+        self.assertEqual("/tmp/key.pem", db.ssl_key)
+
+        archived = format_database_archive_toml("appdb", cfg)
+        self.assertIn("ssl = true", archived)
+        self.assertIn("require-x509 = true", archived)
+        self.assertIn('ssl-key = ""', archived)
+        self.assertNotIn("/tmp/key.pem", archived)
+        self.assertNotIn("db_secret_value", archived)
+
+        sql_plain = DatabaseManager._build_bootstrap_sql("mydb", "app_u", "pw", "127.0.0.1", ssl=False)
+        self.assertIn("'app_u'@'127.0.0.1' IDENTIFIED BY 'pw' REQUIRE NONE;", sql_plain)
+
+        sql_ssl = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "127.0.0.1", ssl=True, require_secure_transport=True, require_x509=False
+        )
+        self.assertIn("'app_u'@'127.0.0.1' IDENTIFIED BY 'pw' REQUIRE SSL;", sql_ssl)
+        self.assertIn("'root'@'localhost' IDENTIFIED BY 'pw' REQUIRE NONE;", sql_ssl)
+
+        sql_mtls = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "127.0.0.1", ssl=True, require_secure_transport=True, require_x509=True
+        )
+        self.assertIn("'app_u'@'127.0.0.1' IDENTIFIED BY 'pw' REQUIRE X509;", sql_mtls)
+        self.assertIn("'root'@'localhost' IDENTIFIED BY 'pw' REQUIRE NONE;", sql_mtls)
+        self.assertNotIn("'app_u'@'%'", sql_mtls)
+
+        # Non-loopback bind IP (e.g. WireGuard / LAN) automatically grants '%' when allowed-hosts is empty
+        sql_lan = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "10.0.0.2", ssl=True, require_secure_transport=True, require_x509=True
+        )
+        self.assertIn("'app_u'@'%' IDENTIFIED BY 'pw' REQUIRE X509;", sql_lan)
+
+        # Explicit allowed-hosts grants only listed hosts (+ local) and revokes stale hosts
+        sql_restricted = DatabaseManager._build_bootstrap_sql(
+            "mydb",
+            "app_u",
+            "pw",
+            "10.0.0.2",
+            ssl=True,
+            require_secure_transport=True,
+            require_x509=True,
+            allowed_hosts="10.0.0.1,192.168.1.%",
+        )
+        self.assertIn("'app_u'@'10.0.0.1' IDENTIFIED BY 'pw' REQUIRE X509;", sql_restricted)
+        self.assertIn("'app_u'@'192.168.1.%' IDENTIFIED BY 'pw' REQUIRE X509;", sql_restricted)
+        self.assertNotIn("'app_u'@'%'", sql_restricted)
+        self.assertIn("DELETE FROM mysql.global_priv WHERE User='app_u' AND Host NOT IN (", sql_restricted)
+        self.assertIn("DELETE FROM mysql.db WHERE User='app_u' AND Host NOT IN (", sql_restricted)
+
+        payload_ssl = format_my_cnf_bytes("pw", ssl_ca="/tmp/ca.pem", ssl_verify_server_cert=False).decode("utf-8")
+        self.assertIn('ssl-ca="', payload_ssl)
+        self.assertIn("ssl-verify-server-cert=0\n", payload_ssl)
+
+    def test_tls_manager_certs_san_regen_permissions_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            tm = TlsManager(tp / "certs", tp / "databases")
+            cfg = DatabaseConfig(
+                ip="127.0.0.1",
+                ssl=True,
+                tls_version="TLSv1.3",
+                require_x509=True,
+                ssl_san="IP:203.0.113.10,DNS:db.example.com",
+            )
+            with self.assertRaises(ValueError):
+                TlsManager.validate_tls_version("TLSv1.0")
+            self.assertEqual("TLSv1.2,TLSv1.3", TlsManager.validate_tls_version("tlsv1.2, TLSv1.3"))
+
+            b1 = tm.ensure_database_tls("alpha", cfg)
+            self.assertTrue(b1.ca_path.is_file())
+            self.assertIsNotNone(b1.client_cert_path)
+            self.assertIsNotNone(b1.client_key_path)
+            assert b1.client_cert_path is not None and b1.client_key_path is not None
+            self.assertTrue(b1.client_cert_path.is_file())
+            self.assertTrue(b1.client_key_path.read_text(encoding="utf-8").startswith("-----BEGIN PRIVATE KEY-----"))
+
+            if os.name != "nt":
+                self.assertEqual(0o600, tm.ca_key_path.stat().st_mode & 0o777)
+                self.assertEqual(0o600, b1.client_key_path.stat().st_mode & 0o777)
+                self.assertEqual(0o600, b1.server_key_path.stat().st_mode & 0o777)
+
+            info = TlsManager.inspect_certificate(b1.server_cert_path)
+            self.assertIn(TlsManager.canonicalize_san("DNS", "localhost"), info.canonical_sans)
+            self.assertIn(TlsManager.canonicalize_san("IP", "127.0.0.1"), info.canonical_sans)
+            self.assertIn(TlsManager.canonicalize_san("IP", "::1"), info.canonical_sans)
+            self.assertIn(TlsManager.canonicalize_san("IP", "203.0.113.10"), info.canonical_sans)
+            self.assertIn(TlsManager.canonicalize_san("DNS", "db.example.com"), info.canonical_sans)
+
+            # No regeneration when SANs unchanged (verifies ::1 canonicalization)
+            srv_before = b1.server_cert_path.read_text(encoding="utf-8")
+            ca_before = b1.ca_path.read_text(encoding="utf-8")
+            tm.ensure_database_tls("alpha", cfg)
+            self.assertEqual(srv_before, b1.server_cert_path.read_text(encoding="utf-8"))
+            self.assertEqual(ca_before, b1.ca_path.read_text(encoding="utf-8"))
+
+            # Automatic regeneration when ssl-san changes
+            cfg.ssl_san = "IP:203.0.113.20,DNS:db2.example.com"
+            tm.ensure_database_tls("alpha", cfg)
+            self.assertNotEqual(srv_before, b1.server_cert_path.read_text(encoding="utf-8"))
+            self.assertEqual(ca_before, b1.ca_path.read_text(encoding="utf-8"))
+            info2 = TlsManager.inspect_certificate(b1.server_cert_path)
+            self.assertIn(TlsManager.canonicalize_san("IP", "203.0.113.20"), info2.canonical_sans)
+            self.assertIn(TlsManager.canonicalize_san("DNS", "db2.example.com"), info2.canonical_sans)
+
+            # Rotation keeps CA intact and generates optional per-DB client cert
+            rotated = tm.rotate_database_tls("alpha", cfg, rotate_shared_client=False, per_db_client=True)
+            self.assertEqual(ca_before, rotated.ca_path.read_text(encoding="utf-8"))
+            self.assertTrue(tm.get_db_client_cert_path("alpha").is_file())
+
+            # Key-certificate mismatch detection & automatic recovery
+            self.assertTrue(TlsManager._key_matches_certificate(b1.server_key_path, b1.server_cert_path))
+            b1.server_key_path.write_text(b1.client_key_path.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertFalse(TlsManager._key_matches_certificate(b1.server_key_path, b1.server_cert_path))
+            tm.ensure_database_tls("alpha", cfg)
+            self.assertTrue(TlsManager._key_matches_certificate(b1.server_key_path, b1.server_cert_path))
+
+            # Shared client cert standalone rotation preserves CA
+            shared_before = tm.shared_client_cert_path.read_text(encoding="utf-8")
+            tm.rotate_shared_client_cert()
+            self.assertNotEqual(shared_before, tm.shared_client_cert_path.read_text(encoding="utf-8"))
+            self.assertEqual(ca_before, tm.ca_cert_path.read_text(encoding="utf-8"))
+            self.assertTrue(TlsManager._key_matches_certificate(tm.shared_client_key_path, tm.shared_client_cert_path))
+
+            # Corrupted/empty Root CA triggers automatic CA + server + shared & per-DB client recovery
+            db_client_before = tm.get_db_client_cert_path("alpha").read_text(encoding="utf-8")
+            tm.ca_cert_path.write_text("", encoding="utf-8")
+            recovered = tm.ensure_database_tls("alpha", cfg)
+            self.assertNotEqual(ca_before, tm.ca_cert_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(db_client_before, tm.get_db_client_cert_path("alpha").read_text(encoding="utf-8"))
+            self.assertEqual(tm.get_db_client_cert_path("alpha"), recovered.client_cert_path)
+            self.assertTrue(TlsManager._key_matches_certificate(tm.ca_key_path, tm.ca_cert_path))
+            self.assertTrue(TlsManager._key_matches_certificate(b1.server_key_path, b1.server_cert_path))
+            self.assertTrue(
+                TlsManager._key_matches_certificate(tm.get_db_client_key_path("alpha"), tm.get_db_client_cert_path("alpha"))
+            )
+
+            if os.name != "nt":
+                link = tp / "ca-link.pem"
+                link.symlink_to(b1.ca_path)
+                sym_cfg = DatabaseConfig(
+                    ssl=True,
+                    ssl_ca=str(link),
+                    ssl_cert=str(b1.server_cert_path),
+                    ssl_key=str(b1.server_key_path),
+                )
+                with self.assertRaises(PermissionError):
+                    tm.ensure_database_tls("alpha", sym_cfg)
+
+    def test_end_to_end_tls13_mtls_mariadb(self):
+        import socket
+        import subprocess
+
+        dbc_jar = Path(__file__).resolve().parents[2] / "java" / "target" / "DBC.jar"
+        if not dbc_jar.is_file() or not BinaryManager.is_linux() or not BinaryManager.is_x86_64():
+            self.skipTest("Embedded Linux x86_64 MariaDB jar not available for offline TLS e2e test")
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            bins = tp / "mariaDB_binaries"
+            prefix = "ch/vorburger/mariadb4j/mariadb-11.4.5/linux/"
+            with zipfile.ZipFile(dbc_jar) as zf:
+                for m in zf.infolist():
+                    if m.filename.startswith(prefix) and not m.is_dir():
+                        rel = m.filename[len(prefix):]
+                        out = bins / rel
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        out.write_bytes(zf.read(m))
+                        os.chmod(out, 0o755)
+
+            with socket.socket() as ss:
+                ss.bind(("127.0.0.1", 0))
+                free_port = ss.getsockname()[1]
+
+            os.chdir(tp)
+            dm = None
+            try:
+                app_cfg = AppConfig(password="AesBackupPass!2026")
+                db_cfg = DatabaseConfig(
+                    ip="127.0.0.1",
+                    port=free_port,
+                    username="app_mtls",
+                    password="MtlsPass!2026",
+                    ssl=True,
+                    tls_version="TLSv1.3",
+                    require_secure_transport=True,
+                    require_x509=True,
+                )
+                dm = DatabaseManager(app_cfg)
+                bm = BackupManager(dm)
+                self.assertTrue(dm.start_database("mtlsdb", db_cfg))
+
+                cli = dm.get_binaries_dir() / "bin" / "mariadb"
+                dump = dm.get_binaries_dir() / "bin" / "mariadb-dump"
+                ca_pem = dm.tls_manager.ca_cert_path
+                client_cert = dm.tls_manager.shared_client_cert_path
+                client_key = dm.tls_manager.shared_client_key_path
+
+                env = os.environ.copy()
+                BinaryManager.configure_library_environment(env, dm.get_binaries_dir())
+                env["MYSQL_PWD"] = "MtlsPass!2026"
+
+                # Plain TCP rejected
+                r_plain = subprocess.run(
+                    [str(cli), "--no-defaults", "--protocol=tcp", "--skip-ssl", "-h", "127.0.0.1", "-P", str(free_port), "-u", "app_mtls", "-e", "SELECT 1;"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(0, r_plain.returncode)
+
+                # TLS without client cert rejected (REQUIRE X509)
+                r_no_cert = subprocess.run(
+                    [str(cli), "--no-defaults", "--protocol=tcp", f"--ssl-ca={ca_pem}", "-h", "127.0.0.1", "-P", str(free_port), "-u", "app_mtls", "-e", "SELECT 1;"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(0, r_no_cert.returncode)
+
+                # mTLS succeeds over TLSv1.3
+                r_mtls = subprocess.run(
+                    [
+                        str(cli), "--no-defaults", "--protocol=tcp",
+                        f"--ssl-ca={ca_pem}", f"--ssl-cert={client_cert}", f"--ssl-key={client_key}",
+                        "-h", "127.0.0.1", "-P", str(free_port), "-u", "app_mtls",
+                        "-e", "SHOW STATUS LIKE 'Ssl_version';",
+                    ],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(0, r_mtls.returncode, r_mtls.stderr)
+                self.assertIn("TLSv1.3", r_mtls.stdout)
+
+                # Logical backup succeeds
+                self.assertTrue(bm.run_backup("mtlsdb", db_cfg, app_cfg, True))
+
+                # TCP + ssl-ca dump path (Windows simulation) succeeds
+                env_root = os.environ.copy()
+                BinaryManager.configure_library_environment(env_root, dm.get_binaries_dir())
+                env_root["MYSQL_PWD"] = "MtlsPass!2026"
+                r_dump = subprocess.run(
+                    [
+                        str(dump), "--no-defaults", "--protocol=tcp",
+                        f"--ssl-ca={ca_pem}", "--ssl-verify-server-cert=0",
+                        "-h", "127.0.0.1", "-P", str(free_port), "-u", "root", "mtlsdb",
+                    ],
+                    env=env_root, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(0, r_dump.returncode, r_dump.stderr)
+
+                dm.stop_database("mtlsdb")
+                self.assertFalse(dm.is_running("mtlsdb"))
+            finally:
+                if dm is not None:
+                    dm.stop_all()
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

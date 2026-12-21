@@ -20,6 +20,32 @@ public class DatabaseConfig {
     @JsonProperty("max-local-backups")
     private int maxLocalBackups = 7;
 
+    @JsonProperty("allowed-hosts")
+    private String allowedHosts = "";
+
+    private boolean ssl = false;
+
+    @JsonProperty("tls-version")
+    private String tlsVersion = "TLSv1.3";
+
+    @JsonProperty("require-secure-transport")
+    private boolean requireSecureTransport = true;
+
+    @JsonProperty("require-x509")
+    private boolean requireX509 = false;
+
+    @JsonProperty("ssl-san")
+    private String sslSan = "";
+
+    @JsonProperty("ssl-ca")
+    private String sslCa = "";
+
+    @JsonProperty("ssl-cert")
+    private String sslCert = "";
+
+    @JsonProperty("ssl-key")
+    private String sslKey = "";
+
     public String getIp() {
         return ip;
     }
@@ -82,5 +108,99 @@ public class DatabaseConfig {
 
     public void setMaxLocalBackups(int maxLocalBackups) {
         this.maxLocalBackups = maxLocalBackups;
+    }
+
+    public String getAllowedHosts() {
+        return allowedHosts != null ? allowedHosts : "";
+    }
+
+    public void setAllowedHosts(String allowedHosts) {
+        this.allowedHosts = allowedHosts != null ? allowedHosts.trim() : "";
+    }
+
+    public boolean isSsl() {
+        return ssl;
+    }
+
+    public void setSsl(boolean ssl) {
+        this.ssl = ssl;
+    }
+
+    public String getTlsVersion() {
+        return (tlsVersion != null && !tlsVersion.isBlank()) ? tlsVersion.trim() : "TLSv1.3";
+    }
+
+    public void setTlsVersion(String tlsVersion) {
+        this.tlsVersion = (tlsVersion != null && !tlsVersion.isBlank()) ? tlsVersion.trim() : "TLSv1.3";
+    }
+
+    public boolean isRequireSecureTransport() {
+        return requireSecureTransport;
+    }
+
+    public void setRequireSecureTransport(boolean requireSecureTransport) {
+        this.requireSecureTransport = requireSecureTransport;
+    }
+
+    public boolean isRequireX509() {
+        return requireX509;
+    }
+
+    public void setRequireX509(boolean requireX509) {
+        this.requireX509 = requireX509;
+    }
+
+    public String getSslSan() {
+        return sslSan != null ? sslSan : "";
+    }
+
+    public void setSslSan(String sslSan) {
+        this.sslSan = sslSan != null ? sslSan.trim() : "";
+    }
+
+    public String getSslCa() {
+        return sslCa != null ? sslCa : "";
+    }
+
+    public void setSslCa(String sslCa) {
+        this.sslCa = sslCa != null ? sslCa.trim() : "";
+    }
+
+    public String getSslCert() {
+        return sslCert != null ? sslCert : "";
+    }
+
+    public void setSslCert(String sslCert) {
+        this.sslCert = sslCert != null ? sslCert.trim() : "";
+    }
+
+    public String getSslKey() {
+        return sslKey != null ? sslKey : "";
+    }
+
+    public void setSslKey(String sslKey) {
+        this.sslKey = sslKey != null ? sslKey.trim() : "";
+    }
+
+    public DatabaseConfig copy() {
+        DatabaseConfig c = new DatabaseConfig();
+        c.ip = this.ip;
+        c.port = this.port;
+        c.username = this.username;
+        c.password = this.password != null ? this.password.clone() : new char[0];
+        c.autoStart = this.autoStart;
+        c.autoBackup = this.autoBackup;
+        c.backupInterval = this.backupInterval;
+        c.maxLocalBackups = this.maxLocalBackups;
+        c.allowedHosts = this.allowedHosts;
+        c.ssl = this.ssl;
+        c.tlsVersion = this.tlsVersion;
+        c.requireSecureTransport = this.requireSecureTransport;
+        c.requireX509 = this.requireX509;
+        c.sslSan = this.sslSan;
+        c.sslCa = this.sslCa;
+        c.sslCert = this.sslCert;
+        c.sslKey = this.sslKey;
+        return c;
     }
 }

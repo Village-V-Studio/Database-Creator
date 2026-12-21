@@ -11,6 +11,7 @@ from dbc.config.manager import AppConfig, ConfigManager, DatabaseConfig
 from dbc.core.backup_manager import BackupManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
+from dbc.core.tls_manager import CertInfo, TlsBundle, TlsManager
 from dbc.core.trash_manager import DeleteOutcome, TrashManager
 
 try:
@@ -27,7 +28,7 @@ except ImportError:
 
 
 class ConsoleManager:
-    ACTIONS = ("create", "delete", "enable", "disable", "reload", "backup", "status", "stop", "help")
+    ACTIONS = ("create", "delete", "tls", "enable", "disable", "reload", "backup", "status", "stop", "help")
 
     def __init__(
         self,
@@ -149,22 +150,35 @@ class ConsoleManager:
                             yield Completion(a, start_position=-len(prefix))
                 elif (len(words) == 1 and text.endswith(" ")) or (len(words) == 2 and not text.endswith(" ")):
                     action = words[0].lower()
-                    if action in ("enable", "disable", "reload", "backup", "delete"):
+                    if action in ("enable", "disable", "reload", "backup", "delete", "tls"):
                         word = words[1] if len(words) == 2 else ""
                         prefix, current = ("", word)
                         if action != "delete" and "," in word:
                             idx = word.rfind(",")
                             prefix = word[: idx + 1]
                             current = word[idx + 1 :]
+                        if action == "tls" and not prefix and "all".startswith(current.lower()):
+                            yield Completion("all", start_position=-len(word))
                         for db_name in outer.config_manager.get_config().databases:
                             if db_name.lower().startswith(current.lower()):
                                 yield Completion(prefix + db_name, start_position=-len(word))
                 elif (len(words) == 2 and text.endswith(" ")) or (len(words) == 3 and not text.endswith(" ")):
                     action = words[0].lower()
+                    word = words[2] if len(words) == 3 else ""
                     if action == "delete":
-                        word = words[2] if len(words) == 3 else ""
                         if "--force".startswith(word.lower()):
                             yield Completion("--force", start_position=-len(word))
+                    elif action == "tls":
+                        for sub in ("status", "init", "rotate"):
+                            if sub.startswith(word.lower()):
+                                yield Completion(sub, start_position=-len(word))
+                elif len(words) >= 3:
+                    action = words[0].lower()
+                    if action == "tls":
+                        word = "" if text.endswith(" ") else words[-1]
+                        for flag in ("--client", "--per-db-client"):
+                            if flag.startswith(word.lower()):
+                                yield Completion(flag, start_position=-len(word))
 
         return _DBCCompleter()
 
@@ -201,6 +215,7 @@ class ConsoleManager:
             print("Commands:")
             print("  create [name]         - Create a new database interactively")
             print("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)")
+            print("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)")
             print("  enable [name1,name2]  - Start databases")
             print("  disable [name1,name2] - Stop databases")
             print("  reload [name1,name2]  - Reload config (and restart DBs)")
@@ -227,6 +242,8 @@ class ConsoleManager:
             self._handle_create_command(args)
         elif action == "delete":
             self._handle_delete_command(args)
+        elif action == "tls":
+            self._handle_tls_command(args)
         elif action == "enable":
             for name in self._resolve_db_names(targets, config):
                 self.db_manager.start_database(name, config.databases[name])
@@ -266,13 +283,26 @@ class ConsoleManager:
                         print(f"Database {name} was removed from config. Stopping it.")
                         if self.db_manager.is_running(name):
                             self.db_manager.stop_database(name)
-                    elif self._is_db_config_changed(config.databases[name], new_config.databases[name]):
-                        print(f"Reloading database: {name} (config changed)...")
-                        if self.db_manager.is_running(name):
-                            self.db_manager.stop_database(name)
-                        self.db_manager.start_database(name, new_config.databases[name])
                     else:
-                        print(f"Database {name} config unchanged. Skipping.")
+                        baseline = (
+                            self.db_manager.get_active_config(name)
+                            if self.db_manager.is_running(name)
+                            else None
+                        )
+                        if baseline is None:
+                            baseline = config.databases[name]
+                        tls_files_changed = (
+                            self.db_manager.is_running(name)
+                            and self.db_manager.has_active_tls_files_changed(name)
+                        )
+                        if self._is_db_config_changed(baseline, new_config.databases[name]) or tls_files_changed:
+                            reason = "TLS certificates changed" if tls_files_changed else "config changed"
+                            print(f"Reloading database: {name} ({reason})...")
+                            if self.db_manager.is_running(name):
+                                self.db_manager.stop_database(name)
+                            self.db_manager.start_database(name, new_config.databases[name])
+                        else:
+                            print(f"Database {name} config unchanged. Skipping.")
             else:
                 for old_name in config.databases:
                     if old_name not in new_config.databases:
@@ -282,11 +312,16 @@ class ConsoleManager:
                 for name, new_db_cfg in new_config.databases.items():
                     is_running = self.db_manager.is_running(name)
                     if new_db_cfg.auto_start or is_running:
+                        baseline = self.db_manager.get_active_config(name) if is_running else None
+                        if baseline is None:
+                            baseline = config.databases.get(name)
+                        tls_files_changed = is_running and self.db_manager.has_active_tls_files_changed(name)
                         if name not in config.databases:
                             print(f"Starting new database: {name}...")
                             self.db_manager.start_database(name, new_db_cfg)
-                        elif self._is_db_config_changed(config.databases[name], new_db_cfg):
-                            print(f"Reloading database: {name} (config changed)...")
+                        elif (baseline is not None and self._is_db_config_changed(baseline, new_db_cfg)) or tls_files_changed:
+                            reason = "TLS certificates changed" if tls_files_changed else "config changed"
+                            print(f"Reloading database: {name} ({reason})...")
                             if is_running:
                                 self.db_manager.stop_database(name)
                             self.db_manager.start_database(name, new_db_cfg)
@@ -294,13 +329,14 @@ class ConsoleManager:
                             print(f"Starting database: {name} (auto-start enabled)...")
                             self.db_manager.start_database(name, new_db_cfg)
         elif action == "status":
-            print("\n-------------------------------------------------------------")
-            print(f"{'Name':<20} {'Status':<10} {'Port':<10} {'Auto-Backup':<15}")
-            print("-------------------------------------------------------------")
+            print("\n--------------------------------------------------------------------------------")
+            print(f"{'Name':<20} {'Status':<10} {'Port':<8} {'Auto-Backup':<13} {'TLS':<22}")
+            print("--------------------------------------------------------------------------------")
             for name, db_cfg in config.databases.items():
                 state = "[RUNNING]" if self.db_manager.is_running(name) else "[STOPPED]"
-                print(f"{name:<20} {state:<10} {db_cfg.port:<10} {str(db_cfg.auto_backup):<15}")
-            print("-------------------------------------------------------------")
+                tls_label = self._format_tls_label(db_cfg)
+                print(f"{name:<20} {state:<10} {db_cfg.port:<8} {str(db_cfg.auto_backup):<13} {tls_label:<22}")
+            print("--------------------------------------------------------------------------------")
             trash_count = self.trash_manager.count_trash_items()
             if trash_count > 0:
                 print(
@@ -345,6 +381,22 @@ class ConsoleManager:
                 if re.fullmatch(r"[a-zA-Z0-9.:_-]+", normalized) or normalized == "%":
                     break
                 print("Invalid IP address or hostname. Please try again.")
+
+            allowed_hosts = ""
+            if not DatabaseManager._is_loopback_bind_address(normalized):
+                while True:
+                    raw_allowed = self._prompt_line(
+                        "Allowed client hosts (e.g. 10.0.0.1,192.168.1.%, leave empty for '%'): "
+                    ).strip()
+                    if not raw_allowed:
+                        allowed_hosts = ""
+                        break
+                    try:
+                        DatabaseManager._parse_allowed_hosts(raw_allowed)
+                        allowed_hosts = raw_allowed
+                        break
+                    except ValueError as e:
+                        print(str(e))
 
             suggested_port = self._suggest_free_port(config, disk_config)
             connect_host = DatabaseManager.resolve_connect_host(ip)
@@ -431,6 +483,34 @@ class ConsoleManager:
                         pass
                     print("Please enter an integer >= 0.")
 
+            raw_ssl = self._prompt_line("Enable TLS 1.3 encryption? (y/N): ").strip().lower()
+            ssl_enabled = raw_ssl in ("y", "yes")
+            require_x509 = False
+            ssl_san = ""
+            if ssl_enabled:
+                raw_mtls = self._prompt_line(
+                    "Require client certificate / mTLS (REQUIRE X509)? (y/N): "
+                ).strip().lower()
+                require_x509 = raw_mtls in ("y", "yes")
+                if require_x509 and username.lower() == "root":
+                    print(
+                        "[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
+                        "for internal operations. Consider using a dedicated non-root username for strict mTLS."
+                    )
+                while True:
+                    raw_san = self._prompt_line(
+                        "Extra SANs for remote access (e.g. IP:1.2.3.4,DNS:db.example.com, leave empty for local): "
+                    ).strip()
+                    if not raw_san:
+                        ssl_san = ""
+                        break
+                    try:
+                        TlsManager.build_server_sans(ip, raw_san)
+                        ssl_san = raw_san
+                        break
+                    except ValueError as e:
+                        print(f"Invalid SAN entry: {e}")
+
             new_db = DatabaseConfig(
                 ip=ip,
                 port=port,
@@ -440,15 +520,36 @@ class ConsoleManager:
                 auto_backup=auto_backup,
                 backup_interval=backup_interval,
                 max_local_backups=max_local_backups,
+                allowed_hosts=allowed_hosts,
+                ssl=ssl_enabled,
+                tls_version="TLSv1.3",
+                require_secure_transport=True,
+                require_x509=require_x509,
+                ssl_san=ssl_san,
             )
+
+            generated_tls: TlsBundle | None = None
+            if ssl_enabled:
+                try:
+                    generated_tls = self.db_manager.tls_manager.ensure_database_tls(name, new_db)
+                except Exception as e:
+                    print(f"[ERROR] Failed to generate TLS certificates: {e}", file=sys.stderr)
+                    fallback = self._prompt_line("Continue creating database with TLS disabled? [y/N]: ").strip().lower()
+                    if fallback not in ("y", "yes"):
+                        return
+                    new_db.ssl = False
+                    new_db.require_x509 = False
+                    new_db.ssl_san = ""
 
             if not self.config_manager.add_database(name, new_db):
                 return
 
             print(
                 f"Database '{name}' successfully added to config.toml! "
-                f"(IP: {ip}, Port: {port}, User: {username})"
+                f"(IP: {ip}, Port: {port}, User: {username}, TLS: {self._format_tls_label(new_db)})"
             )
+            if generated_tls is not None and not generated_tls.custom_certs:
+                self._print_client_cert_paths(generated_tls)
             start_now = self._prompt_line(f"Start database '{name}' now? [Y/n]: ").strip().lower()
             if start_now in ("", "y", "yes"):
                 loaded = self.config_manager.get_config().databases.get(name, new_db)
@@ -555,6 +656,159 @@ class ConsoleManager:
         except (KeyboardInterrupt, EOFError):
             print("\nDeletion cancelled.")
 
+    def _handle_tls_command(self, args: list[str]) -> None:
+        if len(args) < 2:
+            print("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]")
+            return
+        rotate_shared_client = False
+        per_db_client = False
+        positional: list[str] = []
+        for tok in args[1:]:
+            lower = tok.strip().lower()
+            if lower in ("--client", "--rotate-client"):
+                rotate_shared_client = True
+            elif lower == "--per-db-client":
+                per_db_client = True
+            elif lower.startswith("-"):
+                print(
+                    f"Unknown option '{tok}'. "
+                    "Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]"
+                )
+                return
+            else:
+                positional.append(tok.strip())
+        if not positional or len(positional) > 2:
+            print("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]")
+            return
+
+        subcommands = {"status", "init", "rotate"}
+        if len(positional) == 1:
+            if positional[0].lower() in subcommands:
+                target_arg, subcmd = "all", positional[0].lower()
+            else:
+                target_arg, subcmd = positional[0], "status"
+        else:
+            p0, p1 = positional
+            if p1.lower() in subcommands:
+                target_arg, subcmd = p0, p1.lower()
+            elif p0.lower() in subcommands:
+                subcmd, target_arg = p0.lower(), p1
+            else:
+                print(f"Unknown TLS subcommand '{p1}'. Expected: status, init, or rotate.")
+                return
+
+        config = self.config_manager.get_config()
+        if target_arg.lower() == "all":
+            target_names = list(config.databases.keys())
+            if not target_names:
+                print("No databases configured in config.toml.")
+                return
+        else:
+            target_names = self._resolve_db_names(target_arg, config)
+            if not target_names:
+                return
+
+        tls_manager = self.db_manager.tls_manager
+        if subcmd == "status":
+            for name in target_names:
+                st = tls_manager.describe_database_tls_status(name, config.databases[name])
+                print(f"\n[TLS] Database: {st.db_name}")
+                print(f"  Enabled:       {'YES' if st.enabled else 'NO'}")
+                print(f"  Mode:          {'Custom PEM' if st.custom_certs else 'Managed (Shared Root CA)'}")
+                print(f"  TLS Version:   {st.tls_version}")
+                print(f"  Require SSL:   {st.require_secure_transport}")
+                print(f"  Require X509:  {st.require_x509} (mTLS)")
+                if st.error:
+                    print(f"  [ERROR]        {st.error}")
+                self._print_cert_status_line("CA Cert", st.ca_path, st.ca_info)
+                self._print_cert_status_line("Server Cert", st.server_cert_path, st.server_info)
+                print(f"  Server Key:    {self._format_file_status(st.server_key_path)}")
+                if st.server_info and st.server_info.sans:
+                    print(f"  Server SANs:   {', '.join(st.server_info.sans)}")
+                elif st.expected_sans:
+                    print(f"  Expected SANs: {', '.join(st.expected_sans)}")
+                if not st.custom_certs:
+                    self._print_cert_status_line("Client Cert", st.client_cert_path, st.client_info)
+                    print(f"  Client Key:    {self._format_file_status(st.client_key_path)}")
+            print()
+        elif subcmd == "init":
+            try:
+                self.config_manager.peek_disk_config()
+            except Exception as e:
+                print(f"[ERROR] config.toml currently has syntax errors or cannot be read: {e}", file=sys.stderr)
+                print("Please fix or finish saving config.toml before initializing TLS.", file=sys.stderr)
+                return
+            for name in target_names:
+                updated = config.databases[name].copy()
+                updated.ssl = True
+                try:
+                    bundle = tls_manager.ensure_database_tls(name, updated)
+                    if not self.config_manager.update_database(name, updated):
+                        continue
+                    print(f"[TLS] Enabled TLS for '{name}' ({bundle.tls_version}).")
+                    if not bundle.custom_certs:
+                        self._print_client_cert_paths(bundle)
+                    if self.db_manager.is_running(name):
+                        print(f"  -> Run 'reload {name}' to restart the running database with TLS enabled.")
+                except Exception as e:
+                    print(f"[ERROR] Failed to initialize TLS for '{name}': {e}", file=sys.stderr)
+        elif subcmd == "rotate":
+            managed_rotated = 0
+            for name in target_names:
+                try:
+                    bundle = tls_manager.rotate_database_tls(
+                        name,
+                        config.databases[name],
+                        rotate_shared_client=False,
+                        per_db_client=per_db_client,
+                    )
+                    managed_rotated += 1
+                    if not bundle.custom_certs:
+                        self._print_client_cert_paths(bundle)
+                    print(f"  -> Run 'reload {name}' to apply rotated certificates to the running database.")
+                except Exception as e:
+                    print(f"[ERROR] Failed to rotate TLS certificates for '{name}': {e}", file=sys.stderr)
+            if rotate_shared_client and managed_rotated > 0:
+                try:
+                    tls_manager.rotate_shared_client_cert()
+                    print(f"  Shared client cert: {tls_manager.shared_client_cert_path}")
+                    print(f"  Shared client key:  {tls_manager.shared_client_key_path}")
+                except Exception as e:
+                    print(f"[ERROR] Failed to rotate shared client certificate: {e}", file=sys.stderr)
+
+    @staticmethod
+    def _print_client_cert_paths(bundle: TlsBundle) -> None:
+        print(f"  CA cert:     {bundle.ca_path}")
+        if bundle.client_cert_path is not None:
+            print(f"  Client cert: {bundle.client_cert_path}")
+        if bundle.client_key_path is not None:
+            print(f"  Client key:  {bundle.client_key_path}")
+
+    @staticmethod
+    def _print_cert_status_line(label: str, path: Path | None, info: CertInfo | None) -> None:
+        padded = f"{label + ':':<14} "
+        if path is None:
+            print(f"  {padded}(not set)")
+        elif info is not None:
+            print(f"  {padded}{path} (expires: {info.formatted_expiry()})")
+        elif path.exists():
+            print(f"  {padded}{path} (present, could not inspect)")
+        else:
+            print(f"  {padded}{path} (missing)")
+
+    @staticmethod
+    def _format_file_status(path: Path | None) -> str:
+        if path is None:
+            return "(not set)"
+        return str(path) if path.exists() else f"{path} (missing)"
+
+    @staticmethod
+    def _format_tls_label(db: DatabaseConfig | None) -> str:
+        if db is None or not db.ssl:
+            return "OFF"
+        ver = db.tls_version or "TLSv1.3"
+        return f"{ver}+mTLS" if db.require_x509 else ver
+
     @staticmethod
     def _validate_new_db_name(name: str, config: AppConfig, disk_config: AppConfig | None = None) -> bool:
         if not name or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
@@ -611,4 +865,13 @@ class ConsoleManager:
             or old_db.username != new_db.username
             or old_db.password != new_db.password
             or old_db.ip != new_db.ip
+            or old_db.allowed_hosts != new_db.allowed_hosts
+            or old_db.ssl != new_db.ssl
+            or old_db.tls_version != new_db.tls_version
+            or old_db.require_secure_transport != new_db.require_secure_transport
+            or old_db.require_x509 != new_db.require_x509
+            or old_db.ssl_san != new_db.ssl_san
+            or old_db.ssl_ca != new_db.ssl_ca
+            or old_db.ssl_cert != new_db.ssl_cert
+            or old_db.ssl_key != new_db.ssl_key
         )

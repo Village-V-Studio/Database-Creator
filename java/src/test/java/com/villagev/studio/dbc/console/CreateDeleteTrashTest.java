@@ -168,6 +168,7 @@ public class CreateDeleteTrashTest {
                         "y",         // Auto-backup
                         "12",        // Backup interval
                         "5",         // Max local backups
+                        "n",         // Enable TLS 1.3? no
                         "n"          // Start now? no
                 ));
                 Queue<String> pwInputs = new ArrayDeque<>(List.of(
@@ -259,7 +260,7 @@ public class CreateDeleteTrashTest {
 
                 // 5. External valid edit on disk must not hide config diff in currentConfig before reload
                 Files.writeString(cfgPath, savedValid + "\n[database.ext]\nport = 3390\n", StandardCharsets.UTF_8);
-                Queue<String> addAfterExtLines = new ArrayDeque<>(List.of("127.0.0.1", "3391", "root", "n", "n", "n"));
+                Queue<String> addAfterExtLines = new ArrayDeque<>(List.of("127.0.0.1", "3391", "root", "n", "n", "n", "n"));
                 Queue<String> addAfterExtPw = new ArrayDeque<>(List.of("pw", "pw"));
                 console.processCommand("create db_after", new Manager.PromptIO() {
                     @Override
@@ -277,6 +278,59 @@ public class CreateDeleteTrashTest {
                 }
                 if (configManager.getConfig().getDatabases().containsKey("ext")) {
                     throw new AssertionError("Unreloaded external DB 'ext' leaked into currentConfig before reload");
+                }
+
+                // 6. Interactive create with non-loopback IP + allowed-hosts + TLS 1.3 + mTLS + extra SAN, then tls status/init/rotate
+                Queue<String> tlsCreateLines = new ArrayDeque<>(List.of(
+                        "10.0.0.2",
+                        "10.0.0.1",
+                        "3392",
+                        "app_tls",
+                        "n",
+                        "n",
+                        "y",
+                        "y",
+                        "IP:203.0.113.10,DNS:db.example.com",
+                        "n"
+                ));
+                Queue<String> tlsCreatePw = new ArrayDeque<>(List.of("TlsPass!1", "TlsPass!1"));
+                console.processCommand("create tlsdb", new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return tlsCreateLines.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return tlsCreatePw.remove();
+                    }
+                });
+                DatabaseConfig tlsCreated = configManager.getConfig().getDatabases().get("tlsdb");
+                if (tlsCreated == null || !"10.0.0.2".equals(tlsCreated.getIp())
+                        || !"10.0.0.1".equals(tlsCreated.getAllowedHosts())
+                        || !tlsCreated.isSsl() || !tlsCreated.isRequireX509()
+                        || !"IP:203.0.113.10,DNS:db.example.com".equals(tlsCreated.getSslSan())) {
+                    throw new AssertionError("tlsdb TLS config fields mismatch");
+                }
+                if (!Files.isRegularFile(workDir.resolve("certs/ca.pem"))
+                        || !Files.isRegularFile(workDir.resolve("certs/client/client-cert.pem"))
+                        || !Files.isRegularFile(workDir.resolve("certs/client/client-key.pem"))) {
+                    throw new AssertionError("Expected shared CA and client certs to be generated");
+                }
+                console.processCommand("tls tlsdb status", createPrompt);
+                console.processCommand("tls db_after init", createPrompt);
+                DatabaseConfig afterInit = configManager.getConfig().getDatabases().get("db_after");
+                if (afterInit == null || !afterInit.isSsl()) {
+                    throw new AssertionError("tls db_after init did not enable ssl in config");
+                }
+                String caBeforeRotate = Files.readString(workDir.resolve("certs/ca.pem"), StandardCharsets.UTF_8);
+                console.processCommand("tls tlsdb rotate --per-db-client", createPrompt);
+                String caAfterRotate = Files.readString(workDir.resolve("certs/ca.pem"), StandardCharsets.UTF_8);
+                if (!caBeforeRotate.equals(caAfterRotate)) {
+                    throw new AssertionError("Root CA changed unexpectedly during rotate");
+                }
+                if (!Files.isRegularFile(workDir.resolve("databases/tlsdb/certs/client-cert.pem"))) {
+                    throw new AssertionError("Per-DB client cert was not created by --per-db-client");
                 }
             } finally {
                 dbManager.stopAll();

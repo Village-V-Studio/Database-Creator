@@ -87,31 +87,49 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
     return (tmp_run_dir / file_name).resolve()
 
 
-def format_my_cnf_bytes(password: str | None) -> bytes:
-    """Format a MariaDB client defaults payload in memory with escaped quotes, backslashes, and newlines."""
+def _escape_my_cnf_value(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def format_my_cnf_bytes(
+    password: str | None,
+    ssl_ca: Path | str | None = None,
+    ssl_verify_server_cert: bool = True,
+) -> bytes:
+    """Format a MariaDB client defaults payload in memory with escaped values."""
     lines = ["[client]\n"]
     if password:
-        escaped = (
-            password.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-        )
-        lines.append(f'password="{escaped}"\n')
+        lines.append(f'password="{_escape_my_cnf_value(password)}"\n')
+    if ssl_ca is not None and str(ssl_ca).strip():
+        ca_resolved = str(Path(ssl_ca).resolve())
+        lines.append(f'ssl-ca="{_escape_my_cnf_value(ca_resolved)}"\n')
+        if not ssl_verify_server_cert:
+            lines.append("ssl-verify-server-cert=0\n")
     return "".join(lines).encode("utf-8")
 
 
 @contextmanager
-def mariadb_client_auth(password: str | None, env: dict[str, str]) -> Iterator[tuple[list[str], tuple[int, ...]]]:
+def mariadb_client_auth(
+    password: str | None,
+    env: dict[str, str],
+    ssl_ca: Path | str | None = None,
+    ssl_verify_server_cert: bool = True,
+) -> Iterator[tuple[list[str], tuple[int, ...]]]:
     """Provide MariaDB client auth args without writing plaintext passwords to disk."""
-    if not password:
+    has_ca = ssl_ca is not None and bool(str(ssl_ca).strip())
+    if not password and not has_ca:
         yield ["--no-defaults"], ()
         return
 
     if os.name != "nt" and Path("/dev/fd").is_dir():
         r_fd, w_fd = os.pipe()
         try:
-            payload = format_my_cnf_bytes(password)
+            payload = format_my_cnf_bytes(password, ssl_ca=ssl_ca, ssl_verify_server_cert=ssl_verify_server_cert)
             view = memoryview(payload)
             written = 0
             while written < len(payload):
@@ -124,11 +142,20 @@ def mariadb_client_auth(password: str | None, env: dict[str, str]) -> Iterator[t
             os.close(r_fd)
         return
 
-    env["MYSQL_PWD"] = password
+    added_pwd = False
+    if password:
+        env["MYSQL_PWD"] = password
+        added_pwd = True
+    args = ["--no-defaults"]
+    if has_ca:
+        args.append(f"--ssl-ca={Path(ssl_ca).resolve()}")  # type: ignore[arg-type]
+        if not ssl_verify_server_cert:
+            args.append("--ssl-verify-server-cert=0")
     try:
-        yield ["--no-defaults"], ()
+        yield args, ()
     finally:
-        env.pop("MYSQL_PWD", None)
+        if added_pwd:
+            env.pop("MYSQL_PWD", None)
 
 
 def escape_sql_literal(val: str) -> str:

@@ -125,20 +125,37 @@ public final class SecurityUtils {
     }
 
     public static void writeMyCnf(Path cnfPath, char[] password) throws IOException {
+        writeMyCnf(cnfPath, password, null, true);
+    }
+
+    public static void writeMyCnf(Path cnfPath, char[] password, Path sslCa, boolean verifyServerCert)
+            throws IOException {
         try (Writer writer = Files.newBufferedWriter(cnfPath, StandardCharsets.UTF_8)) {
             writer.write("[client]\n");
             if (password != null && password.length > 0) {
                 writer.write("password=\"");
-                for (char c : password) {
-                    switch (c) {
-                        case '\\' -> writer.write("\\\\");
-                        case '"' -> writer.write("\\\"");
-                        case '\n' -> writer.write("\\n");
-                        case '\r' -> writer.write("\\r");
-                        default -> writer.write(c);
-                    }
-                }
+                appendCnfEscaped(writer, password);
                 writer.write("\"\n");
+            }
+            if (sslCa != null) {
+                writer.write("ssl-ca=\"");
+                appendCnfEscaped(writer, sslCa.toAbsolutePath().normalize().toString().toCharArray());
+                writer.write("\"\n");
+                if (!verifyServerCert) {
+                    writer.write("ssl-verify-server-cert=0\n");
+                }
+            }
+        }
+    }
+
+    private static void appendCnfEscaped(Writer writer, char[] value) throws IOException {
+        for (char c : value) {
+            switch (c) {
+                case '\\' -> writer.write("\\\\");
+                case '"' -> writer.write("\\\"");
+                case '\n' -> writer.write("\\n");
+                case '\r' -> writer.write("\\r");
+                default -> writer.write(c);
             }
         }
     }

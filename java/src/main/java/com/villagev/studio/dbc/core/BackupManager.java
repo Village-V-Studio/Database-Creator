@@ -7,8 +7,10 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -101,7 +103,9 @@ public class BackupManager {
             String dateStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
             File sqlDump = new File(backupsDir, name + "_" + dateStr + ".sql");
             File zipArchive = new File(backupsDir, name + "_" + dateStr + ".zip");
-            String connectHost = DatabaseManager.resolveConnectHost(dbConfig.getIp());
+            DatabaseConfig activeCfg = dbManager.getActiveConfig(name);
+            DatabaseConfig effectiveCfg = activeCfg != null ? activeCfg : dbConfig;
+            DatabaseManager.ClientTarget target = dbManager.resolveInternalClientTarget(name, effectiveCfg, null);
 
             try {
                 if (!sqlDump.exists()) {
@@ -111,21 +115,22 @@ public class BackupManager {
 
                 Path myCnf = SecurityUtils.createSecureTempFile("dbc_dump_", ".cnf");
                 try {
-                    SecurityUtils.writeMyCnf(myCnf, dbConfig.getPassword());
+                    SecurityUtils.writeMyCnf(myCnf, effectiveCfg.getPassword(), target.sslCa(),
+                            target.verifyServerCert());
 
-                    ProcessBuilder pb = new ProcessBuilder(
-                            mysqldumpExe.getAbsolutePath(),
-                            "--defaults-file=" + myCnf.toAbsolutePath(),
-                            "--protocol=tcp",
-                            "--single-transaction",
-                            "--quick",
-                            "--routines",
-                            "--events",
-                            "--triggers",
-                            "-h", connectHost,
-                            "-P", String.valueOf(dbConfig.getPort()),
-                            "-u", "root",
-                            name);
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(mysqldumpExe.getAbsolutePath());
+                    cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
+                    cmd.addAll(target.transportArgs());
+                    cmd.add("--single-transaction");
+                    cmd.add("--quick");
+                    cmd.add("--routines");
+                    cmd.add("--events");
+                    cmd.add("--triggers");
+                    cmd.add("-u");
+                    cmd.add("root");
+                    cmd.add(name);
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
                     BinaryManager.configureLibraryEnvironment(pb.environment(), dbManager.getBinariesDir());
                     pb.redirectOutput(sqlDump);
                     pb.redirectError(ProcessBuilder.Redirect.INHERIT);
