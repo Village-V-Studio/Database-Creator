@@ -40,6 +40,15 @@ from dbc.core.tls_manager import TlsManager
 from dbc.core.trash_manager import DeleteOutcome, TrashManager
 
 
+def _prompt_feeder(values: list[str]):
+    it = iter(values)
+
+    def _next(_prompt: str) -> str:
+        return next(it)
+
+    return _next
+
+
 def _decrypt_winzip_aes256_zip(zip_path: Path, password: str) -> bytes:
     with zipfile.ZipFile(zip_path, "r") as zf:
         info = zf.infolist()[0]
@@ -313,15 +322,13 @@ class TestDBC(unittest.TestCase):
                 tm = TrashManager(Path(tmp) / "databases", Path(tmp) / "trash")
 
                 # 1. Interactive create db123 (port conflict retry + password mismatch retry)
-                line_answers = iter(["127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n", "n"])
-                pw_answers = iter(["PassA", "PassB", 'My"Sec\\1', 'My"Sec\\1'])
                 console = ConsoleManager(
                     cm,
                     dummy_db,
                     no_backup,
                     tm,
-                    prompt_fn=lambda _: next(line_answers),
-                    password_fn=lambda _: next(pw_answers),
+                    prompt_fn=_prompt_feeder(["127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n", "n"]),
+                    password_fn=_prompt_feeder(["PassA", "PassB", 'My"Sec\\1', 'My"Sec\\1']),
                 )
                 try:
                     console._process_command("create db123")
@@ -341,8 +348,7 @@ class TestDBC(unittest.TestCase):
                     (db123_dir / "ibdata1").write_text("data", encoding="utf-8")
                     dummy_db.running.add("db123")
 
-                    trash_answers = iter(["1", "y"])
-                    console._custom_prompt_fn = lambda _: next(trash_answers)
+                    console._custom_prompt_fn = _prompt_feeder(["1", "y"])
                     console._process_command("delete db123")
                     self.assertNotIn("db123", cm.get_config().databases)
                     self.assertIn("db123", dummy_db.stopped)
@@ -354,8 +360,7 @@ class TestDBC(unittest.TestCase):
                     example_dir.mkdir(parents=True)
                     (example_dir / "ibdata1").write_text("data", encoding="utf-8")
 
-                    force_answers = iter(["example"])
-                    console._custom_prompt_fn = lambda _: next(force_answers)
+                    console._custom_prompt_fn = _prompt_feeder(["example"])
                     console._process_command("delete example --force")
                     self.assertNotIn("example", cm.get_config().databases)
                     self.assertFalse(example_dir.exists())
@@ -371,17 +376,15 @@ class TestDBC(unittest.TestCase):
 
                     # 5. External valid edit on disk does not leak unreloaded DBs into current_config before reload
                     cfg_file.write_text(valid_text + "\n[database.ext]\nport = 3390\n", encoding="utf-8")
-                    ext_lines = iter(["127.0.0.1", "3391", "root", "n", "n", "n", "n"])
-                    ext_pws = iter(["pw", "pw"])
-                    console._custom_prompt_fn = lambda _: next(ext_lines)
-                    console._custom_password_fn = lambda _: next(ext_pws)
+                    console._custom_prompt_fn = _prompt_feeder(["127.0.0.1", "3391", "root", "n", "n", "n", "n"])
+                    console._custom_password_fn = _prompt_feeder(["pw", "pw"])
                     console._process_command("create db_after")
                     self.assertIn("db_after", cm.get_config().databases)
                     self.assertNotIn("ext", cm.get_config().databases)
 
                     # 6. Interactive create with non-loopback IP + allowed-hosts + TLS 1.3 + mTLS + extra SAN, then tls status/init/rotate
                     dummy_db.tls_manager = TlsManager(Path(tmp) / "certs", Path(tmp) / "databases")
-                    tls_lines = iter([
+                    console._custom_prompt_fn = _prompt_feeder([
                         "10.0.0.2",
                         "10.0.0.1",
                         "3392",
@@ -393,9 +396,7 @@ class TestDBC(unittest.TestCase):
                         "IP:203.0.113.10,DNS:db.example.com",
                         "n",
                     ])
-                    tls_pws = iter(["TlsPass!1", "TlsPass!1"])
-                    console._custom_prompt_fn = lambda _: next(tls_lines)
-                    console._custom_password_fn = lambda _: next(tls_pws)
+                    console._custom_password_fn = _prompt_feeder(["TlsPass!1", "TlsPass!1"])
                     console._process_command("create tlsdb")
                     tls_cfg = cm.get_config().databases["tlsdb"]
                     self.assertEqual("10.0.0.2", tls_cfg.ip)
@@ -439,8 +440,23 @@ class TestDBC(unittest.TestCase):
                 dm._initialize_datadir_if_needed(data_dir)
 
             self.assertFalse(marker.exists())
+            self.assertFalse((Path(tmp) / f"{DatabaseManager.INIT_MARKER_NAME}_crashtest").exists())
             self.assertFalse((mysql_dir / "broken_partial.txt").exists())
             self.assertTrue((mysql_dir / "fresh.frm").exists())
+
+            data_dir2 = Path(tmp) / "crashtest2"
+            mysql_dir2 = data_dir2 / "mysql"
+            mysql_dir2.mkdir(parents=True)
+            (mysql_dir2 / "broken_partial2.txt").write_text("corrupt", encoding="utf-8")
+            sibling_marker2 = Path(tmp) / f"{DatabaseManager.INIT_MARKER_NAME}_crashtest2"
+            sibling_marker2.write_text("initializing\n", encoding="utf-8")
+
+            with patch.object(dm, "_run_db_installer", side_effect=fake_installer):
+                dm._initialize_datadir_if_needed(data_dir2)
+
+            self.assertFalse(sibling_marker2.exists())
+            self.assertFalse((mysql_dir2 / "broken_partial2.txt").exists())
+            self.assertTrue((mysql_dir2 / "fresh.frm").exists())
 
     def test_tls_config_roundtrip_and_bootstrap_sql(self):
         cfg = DatabaseConfig(
@@ -554,6 +570,11 @@ class TestDBC(unittest.TestCase):
             self.assertIn(TlsManager.canonicalize_san("IP", "203.0.113.10"), info.canonical_sans)
             self.assertIn(TlsManager.canonicalize_san("DNS", "db.example.com"), info.canonical_sans)
 
+            with patch.object(TlsManager, "find_openssl_executable", return_value=None):
+                fallback_info = TlsManager.inspect_certificate(b1.server_cert_path)
+            self.assertEqual(info.canonical_sans, fallback_info.canonical_sans)
+            self.assertIsNotNone(fallback_info.not_after)
+
             # No regeneration when SANs unchanged (verifies ::1 canonicalization)
             srv_before = b1.server_cert_path.read_text(encoding="utf-8")
             ca_before = b1.ca_path.read_text(encoding="utf-8")
@@ -640,9 +661,9 @@ class TestDBC(unittest.TestCase):
                 ss.bind(("127.0.0.1", 0))
                 free_port = ss.getsockname()[1]
 
-            os.chdir(tp)
             dm = None
             try:
+                os.chdir(tp)
                 app_cfg = AppConfig(password="AesBackupPass!2026")
                 db_cfg = DatabaseConfig(
                     ip="127.0.0.1",

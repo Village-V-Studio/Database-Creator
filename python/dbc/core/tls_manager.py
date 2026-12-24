@@ -1,6 +1,7 @@
 import ipaddress
 import os
 import re
+import secrets
 import shutil
 import ssl
 import subprocess
@@ -9,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from dbc.config.manager import DatabaseConfig
 from dbc.core.security import create_secure_temp_file, secure_path
@@ -248,6 +250,17 @@ class TlsManager:
                 r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
             ):
                 if Path(candidate).is_file():
+                    return candidate
+        else:
+            for candidate in (
+                "/opt/homebrew/opt/openssl@3/bin/openssl",
+                "/opt/homebrew/bin/openssl",
+                "/usr/local/opt/openssl@3/bin/openssl",
+                "/usr/local/bin/openssl",
+                "/usr/bin/openssl",
+            ):
+                p = Path(candidate)
+                if p.is_file() and os.access(p, os.X_OK):
                     return candidate
         return None
 
@@ -613,15 +626,34 @@ class TlsManager:
         except Exception:
             return None
 
+    _MONTHS = {
+        "jan": 1,
+        "feb": 2,
+        "mar": 3,
+        "apr": 4,
+        "may": 5,
+        "jun": 6,
+        "jul": 7,
+        "aug": 8,
+        "sep": 9,
+        "oct": 10,
+        "nov": 11,
+        "dec": 12,
+    }
+
     @classmethod
     def _parse_openssl_date(cls, raw_date: str) -> datetime | None:
-        text = raw_date.strip()
-        for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
-            try:
-                return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue
-        return None
+        tokens = raw_date.strip().split()
+        if len(tokens) < 4:
+            return None
+        try:
+            month = cls._MONTHS[tokens[0].lower()[:3]]
+            day = int(tokens[1])
+            hh, mm, ss = (int(x) for x in tokens[2].split(":"))
+            year = int(tokens[3])
+            return datetime(year, month, day, hh, mm, ss, tzinfo=timezone.utc)
+        except (KeyError, ValueError):
+            return None
 
     @classmethod
     def inspect_certificate(cls, cert_path: Path) -> CertInfo:
@@ -662,9 +694,13 @@ class TlsManager:
         decode_cert_fn = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
         if not callable(decode_cert_fn):
             raise RuntimeError(f"Cannot inspect certificate '{cert_path}': openssl CLI is not available.")
-        decoded = decode_cert_fn(str(cert_path))
+        raw_decoded = decode_cert_fn(str(cert_path))
+        if not isinstance(raw_decoded, dict):
+            raise RuntimeError(f"Cannot inspect certificate '{cert_path}': invalid decoded certificate format.")
+        decoded: dict[Any, Any] = raw_decoded
         subject_parts = [f"{k}={v}" for rdn in decoded.get("subject", ()) for k, v in rdn]
-        not_after = cls._parse_openssl_date(decoded["notAfter"]) if "notAfter" in decoded else None
+        not_after_raw = decoded.get("notAfter")
+        not_after = cls._parse_openssl_date(not_after_raw) if isinstance(not_after_raw, str) else None
         display_sans = []
         for s_type, s_val in decoded.get("subjectAltName", ()):
             if s_type == "DNS":
@@ -887,6 +923,12 @@ class TlsManager:
             "extendedKeyUsage = clientAuth\n",
         )
 
+    @staticmethod
+    def _random_positive_serial_hex() -> str:
+        raw = bytearray(secrets.token_bytes(16))
+        raw[0] = (raw[0] & 0x7F) | 0x40
+        return raw.hex().upper()
+
     def _generate_signed_leaf(
         self,
         openssl: str,
@@ -904,7 +946,7 @@ class TlsManager:
         tmp_req_cnf = create_secure_temp_file("dbc_req_", ".cnf")
         tmp_ext_cnf = create_secure_temp_file("dbc_ext_", ".cnf")
         tmp_csr = create_secure_temp_file("dbc_leaf_", ".csr")
-        tmp_srl = tmp_csr.with_name(tmp_csr.name + ".srl")
+        tmp_srl = create_secure_temp_file("dbc_srl_", ".srl")
         try:
             safe_cn = re.sub(r"[^a-zA-Z0-9._-]", "_", common_name)
             tmp_req_cnf.write_text(
@@ -917,6 +959,7 @@ class TlsManager:
                 encoding="utf-8",
             )
             tmp_ext_cnf.write_text(extensions_block, encoding="utf-8")
+            tmp_srl.write_text(f"{self._random_positive_serial_hex()}\n", encoding="utf-8")
 
             self._run_openssl(openssl, "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", str(tmp_raw))
             self._run_openssl(openssl, "pkcs8", "-topk8", "-nocrypt", "-in", str(tmp_raw), "-out", str(tmp_key))
@@ -945,7 +988,6 @@ class TlsManager:
                 str(ca_cert),
                 "-CAkey",
                 str(ca_key),
-                "-CAcreateserial",
                 "-CAserial",
                 str(tmp_srl),
                 "-out",

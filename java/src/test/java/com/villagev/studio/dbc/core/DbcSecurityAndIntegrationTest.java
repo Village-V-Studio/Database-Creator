@@ -201,6 +201,7 @@ public class DbcSecurityAndIntegrationTest {
         }
 
         TlsManager.CertInfo srvInfo = TlsManager.inspectCertificate(bundle1.serverCertPath());
+        assertNotNull(srvInfo.notAfter());
         assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("DNS", "localhost")));
         assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "127.0.0.1")));
         assertTrue(srvInfo.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "::1")));
@@ -224,10 +225,21 @@ public class DbcSecurityAndIntegrationTest {
         assertTrue(srvInfo2.canonicalSans().contains(TlsManager.canonicalizeSan("IP", "203.0.113.20")));
         assertTrue(srvInfo2.canonicalSans().contains(TlsManager.canonicalizeSan("DNS", "db2.example.com")));
 
-        // Rotation preserves Root CA and creates optional per-DB client cert
+        // Rotation preserves Root CA and creates optional per-DB client cert with distinct positive serial
+        java.security.cert.CertificateFactory cf = java.security.cert.CertificateFactory.getInstance("X.509");
+        java.math.BigInteger serialBefore;
+        try (java.io.InputStream is = Files.newInputStream(bundle1.serverCertPath())) {
+            serialBefore = ((java.security.cert.X509Certificate) cf.generateCertificate(is)).getSerialNumber();
+        }
         TlsManager.TlsBundle rotated = tm.rotateDatabaseTls("alpha", cfg, false, true);
         assertEquals(caBefore, Files.readString(rotated.caPath()));
         assertTrue(Files.isRegularFile(tm.getDbClientCertPath("alpha")));
+        java.math.BigInteger serialAfter;
+        try (java.io.InputStream is = Files.newInputStream(rotated.serverCertPath())) {
+            serialAfter = ((java.security.cert.X509Certificate) cf.generateCertificate(is)).getSerialNumber();
+        }
+        assertTrue(serialBefore.signum() > 0 && serialAfter.signum() > 0, "Serial numbers must be positive");
+        assertNotEquals(serialBefore, serialAfter, "Rotated certificate must have a unique random serial number");
 
         // Key-certificate mismatch detection & automatic recovery
         assertTrue(TlsManager.keyMatchesCertificate(bundle1.serverKeyPath(), bundle1.serverCertPath()));
@@ -447,6 +459,8 @@ public class DbcSecurityAndIntegrationTest {
                     throw new AssertionError("Failed to recover crashed partial DB initialization");
                 }
                 if (Files.exists(crashDir.resolve(DatabaseManager.INIT_MARKER_NAME))
+                        || Files.exists(workDir.resolve("databases")
+                                .resolve(DatabaseManager.INIT_MARKER_NAME + "_crashtest"))
                         || Files.exists(crashDir.resolve("mysql").resolve("broken_partial.txt"))) {
                     throw new AssertionError("Crash recovery marker or partial file remained after recovery");
                 }
@@ -485,11 +499,14 @@ public class DbcSecurityAndIntegrationTest {
                 }
 
                 // 8c. mTLS with CA + client cert + client key must succeed with TLSv1.3
-                String sslStatus = runMysqlCaptureWithArgs(mysqlExe, dbManager.getBinariesDir(), freePort, "app_mtls",
-                        "MtlsPass!2026".toCharArray(), "SHOW STATUS LIKE 'Ssl_version';",
-                        "--ssl-ca=" + caPem, "--ssl-cert=" + clientCert, "--ssl-key=" + clientKey);
-                if (!sslStatus.contains("TLSv1.3")) {
-                    throw new AssertionError("Expected TLSv1.3 session, got: " + sslStatus);
+                verifyJavaTls13MtlsHandshake(freePort, caPem, clientCert, clientKey);
+                if (!BinaryManager.isWindows()) {
+                    String sslStatus = runMysqlCaptureWithArgs(mysqlExe, dbManager.getBinariesDir(), freePort, "app_mtls",
+                            "MtlsPass!2026".toCharArray(), "SHOW STATUS LIKE 'Ssl_version';",
+                            "--ssl-ca=" + caPem, "--ssl-cert=" + clientCert, "--ssl-key=" + clientKey);
+                    if (!sslStatus.contains("TLSv1.3")) {
+                        throw new AssertionError("Expected TLSv1.3 session, got: " + sslStatus);
+                    }
                 }
 
                 // 8d. Logical backup of running TLS+mTLS database must succeed
@@ -512,10 +529,11 @@ public class DbcSecurityAndIntegrationTest {
                             "-u", "root", "mtlsdb");
                     BinaryManager.configureLibraryEnvironment(dumpPb.environment(), dbManager.getBinariesDir());
                     dumpPb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                    dumpPb.redirectError(ProcessBuilder.Redirect.DISCARD);
                     Process dp = dumpPb.start();
+                    byte[] dumpErr = dp.getErrorStream().readAllBytes();
                     if (!dp.waitFor(15, TimeUnit.SECONDS) || dp.exitValue() != 0) {
-                        throw new AssertionError("TCP+TLS root dump failed");
+                        throw new AssertionError("TCP+TLS root dump failed: "
+                                + new String(dumpErr, java.nio.charset.StandardCharsets.UTF_8).trim());
                     }
                 } finally {
                     Files.deleteIfExists(tcpCnf);
@@ -527,6 +545,95 @@ public class DbcSecurityAndIntegrationTest {
                 }
             } finally {
                 dbManager.stopAll();
+            }
+        }
+
+        private static void verifyJavaTls13MtlsHandshake(int port, Path caPem, Path clientCertPem, Path clientKeyPem)
+                throws Exception {
+            var cf = java.security.cert.CertificateFactory.getInstance("X.509");
+            java.security.cert.X509Certificate caCert;
+            java.security.cert.X509Certificate clientCert;
+            try (var caIn = Files.newInputStream(caPem);
+                    var certIn = Files.newInputStream(clientCertPem)) {
+                caCert = (java.security.cert.X509Certificate) cf.generateCertificate(caIn);
+                clientCert = (java.security.cert.X509Certificate) cf.generateCertificate(certIn);
+            }
+            String keyPem = Files.readString(clientKeyPem, java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("-----BEGIN PRIVATE KEY-----", "")
+                    .replace("-----END PRIVATE KEY-----", "")
+                    .replaceAll("\\s+", "");
+            byte[] keyDer = java.util.Base64.getDecoder().decode(keyPem);
+            var privateKey = java.security.KeyFactory.getInstance("EC")
+                    .generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(keyDer));
+
+            char[] storePass = "changeit".toCharArray();
+            var trustStore = java.security.KeyStore.getInstance("PKCS12");
+            trustStore.load(null, storePass);
+            trustStore.setCertificateEntry("ca", caCert);
+            var tmf = javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(trustStore);
+
+            var keyStore = java.security.KeyStore.getInstance("PKCS12");
+            keyStore.load(null, storePass);
+            keyStore.setKeyEntry("client", privateKey, storePass,
+                    new java.security.cert.Certificate[] { clientCert, caCert });
+            var kmf = javax.net.ssl.KeyManagerFactory.getInstance(
+                    javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(keyStore, storePass);
+
+            var sslCtx = javax.net.ssl.SSLContext.getInstance("TLSv1.3");
+            sslCtx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+
+            try (var rawSocket = new java.net.Socket()) {
+                rawSocket.connect(new java.net.InetSocketAddress("127.0.0.1", port), 10000);
+                rawSocket.setSoTimeout(10000);
+                var in = rawSocket.getInputStream();
+                var out = rawSocket.getOutputStream();
+
+                // Read MariaDB initial server greeting packet
+                byte[] header = in.readNBytes(4);
+                if (header.length != 4) {
+                    throw new AssertionError("Failed to read MariaDB greeting header");
+                }
+                int pktLen = (header[0] & 0xFF) | ((header[1] & 0xFF) << 8) | ((header[2] & 0xFF) << 16);
+                int seq = header[3] & 0xFF;
+                byte[] greeting = in.readNBytes(pktLen);
+                if (greeting.length != pktLen) {
+                    throw new AssertionError("Truncated MariaDB greeting packet");
+                }
+
+                // Send 36-byte MySQL/MariaDB SSLRequest packet (CLIENT_PROTOCOL_41 | CLIENT_SSL | CLIENT_SECURE_CONNECTION)
+                int caps = 0x00008a00;
+                byte[] sslReq = new byte[36];
+                sslReq[0] = 32;
+                sslReq[1] = 0;
+                sslReq[2] = 0;
+                sslReq[3] = (byte) (seq + 1);
+                sslReq[4] = (byte) (caps & 0xFF);
+                sslReq[5] = (byte) ((caps >> 8) & 0xFF);
+                sslReq[6] = 0;
+                sslReq[7] = 0;
+                sslReq[8] = 0;
+                sslReq[9] = 0;
+                sslReq[10] = 0;
+                sslReq[11] = 1; // max packet size 16 MiB
+                sslReq[12] = 45; // utf8mb4_general_ci
+                out.write(sslReq);
+                out.flush();
+
+                try (var sslSocket = (javax.net.ssl.SSLSocket) sslCtx.getSocketFactory()
+                        .createSocket(rawSocket, "localhost", port, true)) {
+                    sslSocket.setEnabledProtocols(new String[] { "TLSv1.3" });
+                    var params = sslSocket.getSSLParameters();
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                    sslSocket.setSSLParameters(params);
+                    sslSocket.startHandshake();
+                    String protocol = sslSocket.getSession().getProtocol();
+                    if (!"TLSv1.3".equals(protocol)) {
+                        throw new AssertionError("Expected Java mTLS TLSv1.3 handshake, got: " + protocol);
+                    }
+                }
             }
         }
 

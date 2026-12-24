@@ -7,8 +7,93 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-release:
+  verify-static:
+    name: Pre-Release Static Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Verify VERSION, pom.xml & Git Tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python -c '
+          import os, re
+          from pathlib import Path
+          version = Path("VERSION").read_text(encoding="utf-8").strip()
+          assert re.fullmatch(r"\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?", version), f"Invalid VERSION: {version!r}"
+          pom = Path("java/pom.xml").read_text(encoding="utf-8")
+          m = re.search(r"<revision>([^<]+)</revision>", pom)
+          assert m and m.group(1).strip() == version, f"Mismatch: VERSION={version!r}, pom.xml={m.group(1).strip() if m else None!r}"
+          if os.environ.get("REF_TYPE") == "tag":
+              ref_name = os.environ.get("REF_NAME", "")
+              assert ref_name == f"v{version}", f"Git tag {ref_name!r} does not match VERSION v{version}"
+          print(f"Version check OK: {version}")
+          '
+
+      - name: Run Python Static Checks (compileall, ruff, pyright)
+        run: |
+          cd python
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt ruff pyright
+          python -W error -m compileall -q -f dbc tests build_pyz.py
+          ruff check .
+          pyright
+
+  verify-windows:
+    name: Pre-Release Windows Verification
+    needs: verify-static
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+          cache-dependency-path: java/pom.xml
+
+      - name: Test Java on Windows
+        run: |
+          cd java
+          mvn -B clean package
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Test Python on Windows
+        run: |
+          cd python
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -W error -m compileall -q -f dbc tests build_pyz.py
+          python -m unittest discover -s tests -v
+
+  build-and-release:
+    name: Build & Publish Release
+    needs: [verify-static, verify-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
 
@@ -32,10 +117,6 @@ jobs:
           PROJECT_VER: ${{ steps.project_version.outputs.version }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if [ "$REF_NAME" != "v$PROJECT_VER" ]; then
-              echo "Error: Git tag '$REF_NAME' does not match VERSION file 'v$PROJECT_VER'." >&2
-              exit 1
-            fi
             echo "tag_name=$REF_NAME" >> "$GITHUB_OUTPUT"
           else
             echo "tag_name=v$PROJECT_VER" >> "$GITHUB_OUTPUT"
@@ -65,7 +146,7 @@ jobs:
           cache: maven
           cache-dependency-path: java/pom.xml
 
-      - name: Build Java (DBC.jar)
+      - name: Build & Test Java (DBC.jar)
         env:
           PROJECT_VER: ${{ steps.project_version.outputs.version }}
         run: |
@@ -79,17 +160,15 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Build Python (DBC.pyz)
+      - name: Build & Test Python (DBC.pyz)
         run: |
           cd python
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt ruff pyright
+          python -m pip install -r requirements.txt
           python -W error -m compileall -q -f dbc tests build_pyz.py
-          ruff check .
-          pyright
           python -m unittest discover -s tests -v
           python build_pyz.py
-          python -c 'import zipfile; z=zipfile.ZipFile("DBC.pyz"); names=set(z.namelist()); assert "LICENSE" in names and "VERSION" in names, "Missing LICENSE or VERSION"'
+          python -c 'import zipfile; z=zipfile.ZipFile("DBC.pyz"); names=set(z.namelist()); assert {"LICENSE", "VERSION", "__main__.py"}.issubset(names), "Missing LICENSE, VERSION, or __main__.py"'
           cp DBC.pyz ../DBC.pyz
 
       - name: Create GitHub Release

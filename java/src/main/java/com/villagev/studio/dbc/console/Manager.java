@@ -111,7 +111,13 @@ public class Manager {
                     if (line.isEmpty())
                         continue;
                     LogManager.logCommand(line);
-                    if (!processCommand(line, terminalPrompt)) {
+                    boolean keepRunning = true;
+                    try {
+                        keepRunning = processCommand(line, terminalPrompt);
+                    } catch (Exception cmdEx) {
+                        System.err.println("[ERROR] Command execution failed: " + cmdEx.getMessage());
+                    }
+                    if (!keepRunning) {
                         break;
                     }
                 }

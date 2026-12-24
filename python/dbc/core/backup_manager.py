@@ -15,11 +15,18 @@ import zlib
 from pathlib import Path
 from typing import Any, Dict
 
+from dbc.config.manager import AppConfig, DatabaseConfig
+from dbc.core.binary_manager import BinaryManager
+from dbc.core.database_manager import DatabaseManager
+from dbc.core.log_manager import LogManager
+from dbc.core.security import create_secure_temp_file, mariadb_client_auth, secure_path
+
 pyzipper: Any
 try:
-    import pyzipper  # pyright: ignore[reportMissingImports]
-    pyzipper.AESZipFile
-except (ImportError, OSError, Exception):
+    import pyzipper as _pyzipper  # pyright: ignore[reportMissingImports]
+
+    pyzipper = _pyzipper if hasattr(_pyzipper, "AESZipFile") else None
+except Exception:
     pyzipper = None
 
 paramiko: Any
@@ -27,12 +34,6 @@ try:
     import paramiko  # pyright: ignore[reportMissingModuleSource,reportMissingImports]
 except ImportError:
     paramiko = None
-
-from dbc.config.manager import AppConfig, DatabaseConfig
-from dbc.core.binary_manager import BinaryManager
-from dbc.core.database_manager import DatabaseManager
-from dbc.core.log_manager import LogManager
-from dbc.core.security import create_secure_temp_file, mariadb_client_auth, secure_path
 
 
 # Pure-Python AES-256 S-Box and helpers as universal fallback when neither pyzipper nor libcrypto is found
@@ -71,7 +72,9 @@ def _aes256_expand_key(key: bytes) -> list[list[int]]:
 
 
 def _aes256_encrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
-    xtime = lambda a: ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
+    def _xtime(a: int) -> int:
+        return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
+
     s = [block[i] ^ round_keys[0][i] for i in range(16)]
     for r in range(1, 14):
         s = [_AES_SBOX[b] for b in s]
@@ -84,10 +87,10 @@ def _aes256_encrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
         for c in range(0, 16, 4):
             a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
             t = a0 ^ a1 ^ a2 ^ a3
-            s[c] ^= t ^ xtime(a0 ^ a1)
-            s[c + 1] ^= t ^ xtime(a1 ^ a2)
-            s[c + 2] ^= t ^ xtime(a2 ^ a3)
-            s[c + 3] ^= t ^ xtime(a3 ^ a0)
+            s[c] ^= t ^ _xtime(a0 ^ a1)
+            s[c + 1] ^= t ^ _xtime(a1 ^ a2)
+            s[c + 2] ^= t ^ _xtime(a2 ^ a3)
+            s[c + 3] ^= t ^ _xtime(a3 ^ a0)
         rk = round_keys[r]
         s = [s[i] ^ rk[i] for i in range(16)]
     s = [_AES_SBOX[b] for b in s]
@@ -673,13 +676,17 @@ class BackupManager:
             batch_path = create_secure_temp_file("dbc_sftp_", ".batch")
             try:
                 if os.name == "nt":
-                    askpass_path.write_text("@echo off\r\necho %DBC_SSH_PASS%\r\n", encoding="utf-8")
+                    askpass_path.write_text(
+                        "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!DBC_SSH_PASS!\r\n",
+                        encoding="utf-8",
+                    )
                 else:
                     askpass_path.write_text("#!/bin/sh\nprintf '%s\\n' \"$DBC_SSH_PASS\"\n", encoding="utf-8")
                     os.chmod(askpass_path, 0o700)
 
                 def _sftp_quote(p: str) -> str:
-                    return '"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                    clean = p.replace("\r", "").replace("\n", "")
+                    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
                 batch_lines: list[str] = []
                 cur = "/" if remote_folder.startswith("/") else ""

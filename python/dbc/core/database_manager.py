@@ -1,4 +1,5 @@
 import getpass
+import hashlib
 import os
 import re
 import shutil
@@ -39,7 +40,7 @@ class DatabaseManager:
         self.active_processes: Dict[str, subprocess.Popen] = {}
         self.active_configs: Dict[str, DatabaseConfig] = {}
         self.active_ca_paths: Dict[str, Path] = {}
-        self.active_tls_mtimes: Dict[str, tuple[int, int, int]] = {}
+        self.active_tls_fingerprints: Dict[str, tuple[str, str, str]] = {}
         self.databases_dir = Path("databases")
         self.databases_dir.mkdir(parents=True, exist_ok=True)
         secure_path(self.databases_dir, is_dir=True)
@@ -77,22 +78,26 @@ class DatabaseManager:
         )
 
     @staticmethod
-    def _read_tls_mtimes(paths: tuple[Path, Path, Path]) -> tuple[int, int, int]:
-        vals: list[int] = []
-        for p in paths:
+    def _read_tls_fingerprints(paths: tuple[Path, Path, Path]) -> tuple[str, str, str]:
+        vals: list[str] = []
+        for idx, p in enumerate(paths):
             try:
-                vals.append(p.stat().st_mtime_ns)
+                if idx < 2:
+                    vals.append(hashlib.sha256(p.read_bytes()).hexdigest())
+                else:
+                    st = p.stat()
+                    vals.append(f"{st.st_mtime_ns}:{st.st_size}")
             except OSError:
-                vals.append(-1)
+                vals.append("missing")
         return (vals[0], vals[1], vals[2])
 
     def has_active_tls_files_changed(self, name: str) -> bool:
         with self._map_lock:
             cfg = self.active_configs.get(name)
-            recorded = self.active_tls_mtimes.get(name)
+            recorded = self.active_tls_fingerprints.get(name)
         if cfg is None or not cfg.ssl or recorded is None:
             return False
-        current = self._read_tls_mtimes(self._resolve_tls_file_paths(name, cfg))
+        current = self._read_tls_fingerprints(self._resolve_tls_file_paths(name, cfg))
         return current != recorded
 
     def resolve_internal_client_target(
@@ -331,28 +336,44 @@ class DatabaseManager:
 
     def _initialize_datadir_if_needed(self, data_dir: Path) -> None:
         self._recover_misplaced_datadir_if_needed(data_dir)
-        init_marker = data_dir / self.INIT_MARKER_NAME
-        if init_marker.exists():
+        resolved_dir = data_dir.resolve()
+        parent_dir = resolved_dir.parent
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        legacy_marker = data_dir / self.INIT_MARKER_NAME
+        sibling_marker = parent_dir / f"{self.INIT_MARKER_NAME}_{data_dir.name}"
+        if legacy_marker.exists() or sibling_marker.exists():
             print(
                 f"[DatabaseManager] Detected incomplete initialization for '{data_dir.name}' "
                 "from an unexpected interruption. Cleaning up and re-initializing..."
             )
             self._clean_partial_init_dir(data_dir)
+            sibling_marker.unlink(missing_ok=True)
 
         mysql_sys_dir = data_dir / "mysql"
         if mysql_sys_dir.is_dir() and any(mysql_sys_dir.iterdir()):
             LogManager.debug(f"Data directory '{data_dir}' is already initialized.")
             return
 
-        LogManager.debug(f"Initializing new MariaDB data directory at: {data_dir.resolve()}")
-        data_dir.mkdir(parents=True, exist_ok=True)
-        secure_path(data_dir, is_dir=True)
-        init_marker.write_text("initializing\n", encoding="utf-8")
-        secure_path(init_marker, is_dir=False)
+        LogManager.debug(f"Initializing new MariaDB data directory at: {resolved_dir}")
+        if data_dir.is_dir():
+            self._clean_partial_init_dir(data_dir)
+        if BinaryManager.is_windows():
+            if data_dir.is_dir():
+                try:
+                    data_dir.rmdir()
+                except OSError:
+                    pass
+        else:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            secure_path(data_dir, is_dir=True)
+        sibling_marker.write_text("initializing\n", encoding="utf-8")
+        secure_path(sibling_marker, is_dir=False)
 
         self._run_db_installer(data_dir)
         if (data_dir / "mysql").is_dir():
-            init_marker.unlink(missing_ok=True)
+            secure_path(data_dir, is_dir=True)
+            sibling_marker.unlink(missing_ok=True)
+            legacy_marker.unlink(missing_ok=True)
 
     def _run_db_installer(self, data_dir: Path) -> None:
         ext = ".exe" if BinaryManager.is_windows() else ""
@@ -538,6 +559,7 @@ class DatabaseManager:
         if local_hostname:
             lines.append(f"DROP USER IF EXISTS ''@'{escape_sql_literal(local_hostname)}';")
         lines.append("DELETE FROM mysql.global_priv WHERE User='';")
+        lines.append("DELETE FROM mysql.db WHERE User='';")
         if local_hostname and local_hostname not in ("localhost", "127.0.0.1", "::1"):
             lines.append(f"DROP USER IF EXISTS 'root'@'{escape_sql_literal(local_hostname)}';")
         lines.append("DELETE FROM mysql.global_priv WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');")
@@ -546,6 +568,7 @@ class DatabaseManager:
             esc_sys = escape_sql_literal(sys_user)
             lines.append(f"DROP USER IF EXISTS '{esc_sys}'@'localhost';")
             lines.append(f"DELETE FROM mysql.global_priv WHERE User='{esc_sys}';")
+            lines.append(f"DELETE FROM mysql.db WHERE User='{esc_sys}';")
         lines.append("FLUSH PRIVILEGES;")
 
         root_hosts = ["localhost", "127.0.0.1", "::1"]
@@ -746,7 +769,7 @@ class DatabaseManager:
                 self._initialize_datadir_if_needed(data_dir)
 
                 tls_bundle = None
-                tls_mtimes: tuple[int, int, int] | None = None
+                tls_fingerprints: tuple[str, str, str] | None = None
                 if config.ssl:
                     if config.require_x509 and safe_user.lower() == "root":
                         print(
@@ -755,7 +778,7 @@ class DatabaseManager:
                             "use a dedicated non-root username for strict mTLS enforcement."
                         )
                     tls_bundle = self.tls_manager.ensure_database_tls(name, config)
-                    tls_mtimes = self._read_tls_mtimes(
+                    tls_fingerprints = self._read_tls_fingerprints(
                         (tls_bundle.ca_path, tls_bundle.server_cert_path, tls_bundle.server_key_path)
                     )
 
@@ -846,10 +869,10 @@ class DatabaseManager:
                         self.active_ca_paths[name] = started_ca_path
                     else:
                         self.active_ca_paths.pop(name, None)
-                    if tls_mtimes is not None:
-                        self.active_tls_mtimes[name] = tls_mtimes
+                    if tls_fingerprints is not None:
+                        self.active_tls_fingerprints[name] = tls_fingerprints
                     else:
-                        self.active_tls_mtimes.pop(name, None)
+                        self.active_tls_fingerprints.pop(name, None)
                 print(f"Database {name} successfully started!")
                 return True
             except Exception as e:
@@ -870,7 +893,7 @@ class DatabaseManager:
                 proc = self.active_processes.pop(name, None)
                 config = self.active_configs.pop(name, None)
                 ca_path = self.active_ca_paths.pop(name, None)
-                self.active_tls_mtimes.pop(name, None)
+                self.active_tls_fingerprints.pop(name, None)
             if proc is not None:
                 print(f"Stopping database: {name}...")
                 try:

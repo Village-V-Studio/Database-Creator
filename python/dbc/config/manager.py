@@ -10,7 +10,7 @@ from typing import Dict
 if sys.version_info >= (3, 11):
     import tomllib
 else:
-    import tomli as tomllib  # type: ignore[import-not-found,no-redef]  # pyright: ignore[reportMissingImports]
+    import tomli as tomllib  # pyright: ignore[reportMissingImports]
 
 from dbc.core.security import secure_path
 

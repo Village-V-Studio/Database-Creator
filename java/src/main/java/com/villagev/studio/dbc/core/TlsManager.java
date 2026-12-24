@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -39,6 +40,7 @@ public class TlsManager {
     private static final int CA_VALIDITY_DAYS = 3650;
     private static final int LEAF_VALIDITY_DAYS = 825;
     private static final Duration RENEW_BEFORE = Duration.ofDays(7);
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Pattern DB_NAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]+$");
     private static final Pattern DNS_SAN_PATTERN = Pattern.compile(
             "^(\\*\\.)?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$");
@@ -320,6 +322,20 @@ public class TlsManager {
             for (String path : winCandidates) {
                 Path candidate = Path.of(path);
                 if (Files.isRegularFile(candidate)) {
+                    return candidate.toAbsolutePath().toString();
+                }
+            }
+        } else {
+            String[] posixCandidates = {
+                    "/opt/homebrew/opt/openssl@3/bin/openssl",
+                    "/opt/homebrew/bin/openssl",
+                    "/usr/local/opt/openssl@3/bin/openssl",
+                    "/usr/local/bin/openssl",
+                    "/usr/bin/openssl"
+            };
+            for (String path : posixCandidates) {
+                Path candidate = Path.of(path);
+                if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
                     return candidate.toAbsolutePath().toString();
                 }
             }
@@ -877,6 +893,13 @@ public class TlsManager {
                         + "extendedKeyUsage = clientAuth\n");
     }
 
+    private static String randomPositiveSerialHex() {
+        byte[] bytes = new byte[16];
+        SECURE_RANDOM.nextBytes(bytes);
+        bytes[0] = (byte) ((bytes[0] & 0x7F) | 0x40);
+        return HexFormat.of().withUpperCase().formatHex(bytes);
+    }
+
     private void generateSignedLeaf(String openssl, Path caCert, Path caKey, Path certOut, Path keyOut,
             String commonName, String extensionsBlock) throws Exception {
         Path parentDir = certOut.getParent();
@@ -886,7 +909,7 @@ public class TlsManager {
         Path tmpReqCnf = SecurityUtils.createSecureTempFile("dbc_req_", ".cnf");
         Path tmpExtCnf = SecurityUtils.createSecureTempFile("dbc_ext_", ".cnf");
         Path tmpCsr = SecurityUtils.createSecureTempFile("dbc_leaf_", ".csr");
-        Path tmpSrl = tmpCsr.resolveSibling(tmpCsr.getFileName().toString() + ".srl");
+        Path tmpSrl = SecurityUtils.createSecureTempFile("dbc_srl_", ".srl");
         try {
             SecurityUtils.secureFile(tmpRawKey);
             SecurityUtils.secureFile(tmpKey);
@@ -901,6 +924,7 @@ public class TlsManager {
                             + "O = Database Creator\n",
                     StandardCharsets.UTF_8);
             Files.writeString(tmpExtCnf, extensionsBlock, StandardCharsets.UTF_8);
+            Files.writeString(tmpSrl, randomPositiveSerialHex() + "\n", StandardCharsets.UTF_8);
 
             runOpenSsl(openssl, "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out",
                     tmpRawKey.toString());
@@ -912,7 +936,6 @@ public class TlsManager {
                     "-in", tmpCsr.toString(),
                     "-CA", caCert.toString(),
                     "-CAkey", caKey.toString(),
-                    "-CAcreateserial",
                     "-CAserial", tmpSrl.toString(),
                     "-out", tmpCert.toString(),
                     "-extfile", tmpExtCnf.toString());

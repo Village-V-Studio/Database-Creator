@@ -110,7 +110,12 @@ class ConsoleManager:
                         if not line:
                             continue
                         LogManager.log_command(line)
-                        if not self._process_command(line):
+                        keep_running = True
+                        try:
+                            keep_running = self._process_command(line)
+                        except Exception as cmd_ex:
+                            print(f"[ERROR] Command execution failed: {cmd_ex}", file=sys.stderr)
+                        if not keep_running:
                             break
             else:
                 while True:
@@ -129,7 +134,12 @@ class ConsoleManager:
                     if not line:
                         continue
                     LogManager.log_command(line)
-                    if not self._process_command(line):
+                    keep_running = True
+                    try:
+                        keep_running = self._process_command(line)
+                    except Exception as cmd_ex:
+                        print(f"[ERROR] Command execution failed: {cmd_ex}", file=sys.stderr)
+                    if not keep_running:
                         break
         finally:
             self._pt_output = None

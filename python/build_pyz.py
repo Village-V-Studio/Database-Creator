@@ -24,6 +24,7 @@ def _install_via_pip(build_dir: Path) -> bool:
         [
             sys.executable, "-m", "pip", "install",
             "--no-compile",
+            "--no-deps",
             "--only-binary=:all:",
             "--target", str(build_dir),
             *pkgs,

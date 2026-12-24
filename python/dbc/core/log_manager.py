@@ -192,9 +192,9 @@ class LogManager:
 
     @classmethod
     def _close_locked(cls) -> None:
-        if isinstance(sys.stdout, _DualStream):
+        if isinstance(sys.stdout, _DualStream) and sys.__stdout__ is not None:
             sys.stdout = sys.__stdout__
-        if isinstance(sys.stderr, _DualStream):
+        if isinstance(sys.stderr, _DualStream) and sys.__stderr__ is not None:
             sys.stderr = sys.__stderr__
         if cls._log_file is not None:
             try:

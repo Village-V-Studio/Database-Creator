@@ -75,7 +75,8 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
         return candidate
 
     geteuid_fn = getattr(os, "geteuid", None)
-    uid = int(geteuid_fn()) if callable(geteuid_fn) else 0
+    raw_uid = geteuid_fn() if callable(geteuid_fn) else 0
+    uid = raw_uid if isinstance(raw_uid, int) else 0
     tmp_run_dir = Path(tempfile.gettempdir()) / f"dbc_{uid}"
     if tmp_run_dir.is_symlink():
         raise PermissionError(f"Refusing symlinked temp socket directory: {tmp_run_dir}")

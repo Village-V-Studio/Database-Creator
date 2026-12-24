@@ -14,7 +14,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -38,7 +40,7 @@ public final class DatabaseManager {
     private final Map<String, Process> activeProcesses = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> activeConfigs = new ConcurrentHashMap<>();
     private final Map<String, Path> activeCaPaths = new ConcurrentHashMap<>();
-    private final Map<String, List<Long>> activeTlsMtimes = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> activeTlsFingerprints = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> dbLocks = new ConcurrentHashMap<>();
     private final Object portCheckLock = new Object();
     private final Map<Integer, String> startingPorts = new ConcurrentHashMap<>();
@@ -148,12 +150,12 @@ public final class DatabaseManager {
     }
 
     public boolean hasActiveTlsFilesChanged(String name) {
-        List<Long> recorded = activeTlsMtimes.get(name);
+        List<String> recorded = activeTlsFingerprints.get(name);
         DatabaseConfig cfg = activeConfigs.get(name);
         if (cfg == null || !cfg.isSsl() || recorded == null || recorded.size() != 3) {
             return false;
         }
-        List<Long> current = readTlsMtimes(resolveTlsFilePaths(name, cfg));
+        List<String> current = readTlsFingerprints(resolveTlsFilePaths(name, cfg));
         return !recorded.equals(current);
     }
 
@@ -170,13 +172,20 @@ public final class DatabaseManager {
                 tlsManager.getDbServerKeyPath(name));
     }
 
-    private static List<Long> readTlsMtimes(List<Path> paths) {
-        List<Long> out = new ArrayList<>(paths.size());
-        for (Path p : paths) {
+    private static List<String> readTlsFingerprints(List<Path> paths) {
+        List<String> out = new ArrayList<>(paths.size());
+        for (int i = 0; i < paths.size(); i++) {
+            Path p = paths.get(i);
             try {
-                out.add(Files.getLastModifiedTime(p).toMillis());
-            } catch (IOException e) {
-                out.add(-1L);
+                if (i < 2) {
+                    byte[] data = Files.readAllBytes(p);
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    out.add(HexFormat.of().formatHex(md.digest(data)));
+                } else {
+                    out.add(Files.getLastModifiedTime(p).toMillis() + ":" + Files.size(p));
+                }
+            } catch (Exception e) {
+                out.add("missing");
             }
         }
         return out;
@@ -392,11 +401,16 @@ public final class DatabaseManager {
 
     private void initializeDataDirIfNeeded(File dataDir) throws Exception {
         recoverMisplacedDataDirIfNeeded(dataDir);
-        Path initMarker = dataDir.toPath().resolve(INIT_MARKER_NAME);
-        if (Files.exists(initMarker)) {
+        Path dataPath = dataDir.toPath().toAbsolutePath().normalize();
+        Path parentDir = dataPath.getParent() != null ? dataPath.getParent() : Path.of(".").toAbsolutePath().normalize();
+        Files.createDirectories(parentDir);
+        Path legacyMarker = dataPath.resolve(INIT_MARKER_NAME);
+        Path siblingMarker = parentDir.resolve(INIT_MARKER_NAME + "_" + dataDir.getName());
+        if (Files.exists(legacyMarker) || Files.exists(siblingMarker)) {
             System.out.println("[DatabaseManager] Detected incomplete initialization for '" + dataDir.getName()
                     + "' from an unexpected interruption. Cleaning up and re-initializing...");
-            cleanPartialInitDir(dataDir.toPath());
+            cleanPartialInitDir(dataPath);
+            Files.deleteIfExists(siblingMarker);
         }
 
         File mysqlSysDir = new File(dataDir, "mysql");
@@ -406,14 +420,23 @@ public final class DatabaseManager {
         }
 
         LogManager.debug("Initializing new MariaDB data directory at: " + dataDir.getAbsolutePath());
-        dataDir.mkdirs();
-        SecurityUtils.secureDirectory(dataDir.toPath());
-        Files.writeString(initMarker, "initializing\n", StandardCharsets.UTF_8);
-        SecurityUtils.secureFile(initMarker);
+        if (Files.isDirectory(dataPath)) {
+            cleanPartialInitDir(dataPath);
+        }
+        if (BinaryManager.isWindows()) {
+            Files.deleteIfExists(dataPath);
+        } else {
+            dataDir.mkdirs();
+            SecurityUtils.secureDirectory(dataPath);
+        }
+        Files.writeString(siblingMarker, "initializing\n", StandardCharsets.UTF_8);
+        SecurityUtils.secureFile(siblingMarker);
 
         runDbInstaller(dataDir);
         if (new File(dataDir, "mysql").isDirectory()) {
-            Files.deleteIfExists(initMarker);
+            SecurityUtils.secureDirectory(dataPath);
+            Files.deleteIfExists(siblingMarker);
+            Files.deleteIfExists(legacyMarker);
         }
     }
 
@@ -430,18 +453,36 @@ public final class DatabaseManager {
                             "--datadir=" + dataDir.getCanonicalPath());
                     pb.directory(binariesDir.getAbsoluteFile());
                     BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-                    pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                    pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                    pb.redirectErrorStream(true);
                     Process p = pb.start();
+                    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+                    Thread drain = new Thread(() -> {
+                        byte[] buf = new byte[4096];
+                        try (InputStream is = p.getInputStream()) {
+                            int r;
+                            while ((r = is.read(buf)) != -1) {
+                                if (captured.size() < 32768) {
+                                    captured.write(buf, 0, Math.min(r, 32768 - captured.size()));
+                                }
+                            }
+                        } catch (IOException ignored) {
+                        }
+                    }, "dbc-installer-drain");
+                    drain.setDaemon(true);
+                    drain.start();
                     boolean finished = p.waitFor(120, TimeUnit.SECONDS);
                     if (!finished) {
                         p.destroyForcibly();
+                        drain.join(1000);
                         throw new RuntimeException("Windows DB initialization timed out.");
                     }
+                    drain.join(2000);
                     if (new File(dataDir, "mysql").isDirectory()) {
                         return;
                     }
-                    throw new RuntimeException("Windows DB installer exited with code " + p.exitValue());
+                    String details = captured.toString(StandardCharsets.UTF_8).trim();
+                    throw new RuntimeException("Windows DB installer exited with code " + p.exitValue()
+                            + (details.isEmpty() ? "" : ": " + details));
                 }
             }
         }
@@ -624,6 +665,7 @@ public final class DatabaseManager {
             out.append("';\n");
         }
         out.append("DELETE FROM mysql.global_priv WHERE User='';\n");
+        out.append("DELETE FROM mysql.db WHERE User='';\n");
         if (!localHostname.isBlank()
                 && !localHostname.equals("localhost")
                 && !localHostname.equals("127.0.0.1")
@@ -639,6 +681,9 @@ public final class DatabaseManager {
             SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
             out.append("'@'localhost';\n");
             out.append("DELETE FROM mysql.global_priv WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
+            out.append("';\n");
+            out.append("DELETE FROM mysql.db WHERE User='");
             SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
             out.append("';\n");
         }
@@ -930,7 +975,7 @@ public final class DatabaseManager {
                 initializeDataDirIfNeeded(dataDir);
 
                 TlsManager.TlsBundle tlsBundle = null;
-                List<Long> tlsMtimes = null;
+                List<String> tlsFingerprints = null;
                 if (config.isSsl()) {
                     if (config.isRequireX509() && safeUser.equalsIgnoreCase("root")) {
                         System.out.println("[WARNING] Database '" + name
@@ -939,7 +984,7 @@ public final class DatabaseManager {
                                 + "use a dedicated non-root username for strict mTLS enforcement.");
                     }
                     tlsBundle = tlsManager.ensureDatabaseTls(name, config);
-                    tlsMtimes = readTlsMtimes(List.of(
+                    tlsFingerprints = readTlsFingerprints(List.of(
                             tlsBundle.caPath(), tlsBundle.serverCertPath(), tlsBundle.serverKeyPath()));
                 }
 
@@ -1028,10 +1073,10 @@ public final class DatabaseManager {
                     } else {
                         activeCaPaths.remove(name);
                     }
-                    if (tlsMtimes != null) {
-                        activeTlsMtimes.put(name, tlsMtimes);
+                    if (tlsFingerprints != null) {
+                        activeTlsFingerprints.put(name, tlsFingerprints);
                     } else {
-                        activeTlsMtimes.remove(name);
+                        activeTlsFingerprints.remove(name);
                     }
                 }
                 System.out.println("Database " + name + " successfully started!");
@@ -1061,7 +1106,7 @@ public final class DatabaseManager {
                 proc = activeProcesses.remove(name);
                 config = activeConfigs.remove(name);
                 caPath = activeCaPaths.remove(name);
-                activeTlsMtimes.remove(name);
+                activeTlsFingerprints.remove(name);
             }
             if (proc != null) {
                 try {

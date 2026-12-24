@@ -8,14 +8,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -52,14 +54,38 @@ public final class SecurityUtils {
                 Files.setPosixFilePermissions(path, isDir ? OWNER_DIR_PERMS : OWNER_FILE_PERMS);
             } else if (views.contains("acl")) {
                 AclFileAttributeView aclView = Files.getFileAttributeView(path, AclFileAttributeView.class);
-                UserPrincipal owner = Files.getOwner(path);
-                if (aclView != null && owner != null) {
-                    AclEntry entry = AclEntry.newBuilder()
-                            .setType(AclEntryType.ALLOW)
-                            .setPrincipal(owner)
-                            .setPermissions(EnumSet.allOf(AclEntryPermission.class))
-                            .build();
-                    aclView.setAcl(Collections.singletonList(entry));
+                if (aclView != null) {
+                    List<UserPrincipal> principals = new ArrayList<>();
+                    UserPrincipal owner = Files.getOwner(path);
+                    if (owner != null) {
+                        principals.add(owner);
+                    }
+                    String currentUser = System.getProperty("user.name");
+                    if (currentUser != null && !currentUser.isBlank()) {
+                        try {
+                            UserPrincipal userPrincipal = path.getFileSystem()
+                                    .getUserPrincipalLookupService()
+                                    .lookupPrincipalByName(currentUser);
+                            if (userPrincipal != null && !principals.contains(userPrincipal)) {
+                                principals.add(userPrincipal);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    List<AclEntry> entries = new ArrayList<>(principals.size());
+                    for (UserPrincipal principal : principals) {
+                        AclEntry.Builder b = AclEntry.newBuilder()
+                                .setType(AclEntryType.ALLOW)
+                                .setPrincipal(principal)
+                                .setPermissions(EnumSet.allOf(AclEntryPermission.class));
+                        if (isDir) {
+                            b.setFlags(AclEntryFlag.FILE_INHERIT, AclEntryFlag.DIRECTORY_INHERIT);
+                        }
+                        entries.add(b.build());
+                    }
+                    if (!entries.isEmpty()) {
+                        aclView.setAcl(entries);
+                    }
                 }
             } else {
                 File f = path.toFile();
