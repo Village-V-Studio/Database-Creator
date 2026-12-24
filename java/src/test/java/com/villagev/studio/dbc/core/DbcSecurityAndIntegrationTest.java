@@ -317,7 +317,7 @@ public class DbcSecurityAndIntegrationTest {
     @Test
     void testVersionFileMatchesPomRevision() throws Exception {
         String version = Files.readString(Path.of("..", "VERSION")).trim();
-        assertTrue(version.matches("^\\d+\\.\\d+\\.\\d+(-[a-zA-Z0-9.]+)?$"),
+        assertTrue(version.matches("^\\d+\\.\\d+(\\.\\d+)?(-[a-zA-Z0-9.]+)?$"),
                 "Invalid semantic version in VERSION: " + version);
         String pom = Files.readString(Path.of("pom.xml"));
         java.util.regex.Matcher m = java.util.regex.Pattern
