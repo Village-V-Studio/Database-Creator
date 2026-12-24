@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit;
 import com.villagev.studio.dbc.config.AppConfig;
 import com.villagev.studio.dbc.config.DatabaseConfig;
 
-public class DatabaseManager {
+public final class DatabaseManager {
     public record ClientTarget(List<String> transportArgs, Path sslCa, boolean verifyServerCert) {
     }
 

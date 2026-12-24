@@ -7,6 +7,7 @@ import unittest
 import zipfile
 import zlib
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from dbc.config.manager import (
@@ -133,7 +134,7 @@ class TestDBC(unittest.TestCase):
             self.assertEqual("Europe/Kyiv", LogManager.apply_time_zone("Europe/Kyiv"))
             label = LogManager.apply_time_zone("local")
             self.assertTrue(label.endswith("(local)"))
-            with self.assertRaises(Exception):
+            with self.assertRaises((KeyError, ValueError)):
                 LogManager.apply_time_zone("Invalid/Timezone_XYZ")
         finally:
             LogManager.apply_time_zone("local")
@@ -294,6 +295,7 @@ class TestDBC(unittest.TestCase):
                     def __init__(self):
                         self.stopped: list[str] = []
                         self.running: set[str] = set()
+                        self.tls_manager: Any = None
 
                     def is_running(self, name: str) -> bool:
                         return name in self.running
@@ -306,7 +308,8 @@ class TestDBC(unittest.TestCase):
                         self.running.add(name)
                         return True
 
-                dummy_db = _DummyDbManager()
+                dummy_db: Any = _DummyDbManager()
+                no_backup: Any = None
                 tm = TrashManager(Path(tmp) / "databases", Path(tmp) / "trash")
 
                 # 1. Interactive create db123 (port conflict retry + password mismatch retry)
@@ -314,8 +317,8 @@ class TestDBC(unittest.TestCase):
                 pw_answers = iter(["PassA", "PassB", 'My"Sec\\1', 'My"Sec\\1'])
                 console = ConsoleManager(
                     cm,
-                    dummy_db,  # type: ignore[arg-type]
-                    None,      # type: ignore[arg-type]
+                    dummy_db,
+                    no_backup,
                     tm,
                     prompt_fn=lambda _: next(line_answers),
                     password_fn=lambda _: next(pw_answers),
@@ -631,7 +634,7 @@ class TestDBC(unittest.TestCase):
                         out = bins / rel
                         out.parent.mkdir(parents=True, exist_ok=True)
                         out.write_bytes(zf.read(m))
-                        os.chmod(out, 0o755)
+                        os.chmod(out, 0o700)
 
             with socket.socket() as ss:
                 ss.bind(("127.0.0.1", 0))
@@ -715,6 +718,18 @@ class TestDBC(unittest.TestCase):
                 if dm is not None:
                     dm.stop_all()
                 os.chdir(orig_cwd)
+
+    def test_version_file_matches_java_pom(self):
+        import re
+
+        root_dir = Path(__file__).resolve().parents[2]
+        version = (root_dir / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertRegex(version, r"^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$")
+        pom_text = (root_dir / "java" / "pom.xml").read_text(encoding="utf-8")
+        match = re.search(r"<revision>([^<]+)</revision>", pom_text)
+        self.assertIsNotNone(match, "Missing <revision> element in java/pom.xml")
+        assert match is not None
+        self.assertEqual(version, match.group(1).strip())
 
 
 if __name__ == "__main__":

@@ -182,10 +182,10 @@ def main() -> int:
 
         atexit.register(_shutdown)
         signal.signal(signal.SIGTERM, _sig_handler)
-        if hasattr(signal, "SIGHUP"):
-            signal.signal(signal.SIGHUP, _sig_handler)
-        if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, _sig_handler)
+        for sig_name in ("SIGHUP", "SIGBREAK"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                signal.signal(sig_num, _sig_handler)
 
         for db_name, db_cfg in config.databases.items():
             if db_cfg.auto_start:

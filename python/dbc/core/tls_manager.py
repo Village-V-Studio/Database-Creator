@@ -242,6 +242,8 @@ class TlsManager:
         if os.name == "nt":
             for candidate in (
                 r"C:\Program Files\Git\usr\bin\openssl.exe",
+                r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+                r"C:\Program Files\OpenSSL\bin\openssl.exe",
                 r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
                 r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
             ):
@@ -657,7 +659,10 @@ class TlsManager:
             return CertInfo(cert_path, subject, not_after, display_sans, cls._canonical_san_set(display_sans))
 
         # Pure-stdlib fallback when openssl CLI is unavailable
-        decoded = ssl._ssl._test_decode_cert(str(cert_path))  # type: ignore[attr-defined]
+        decode_cert_fn = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+        if not callable(decode_cert_fn):
+            raise RuntimeError(f"Cannot inspect certificate '{cert_path}': openssl CLI is not available.")
+        decoded = decode_cert_fn(str(cert_path))
         subject_parts = [f"{k}={v}" for rdn in decoded.get("subject", ()) for k, v in rdn]
         not_after = cls._parse_openssl_date(decoded["notAfter"]) if "notAfter" in decoded else None
         display_sans = []

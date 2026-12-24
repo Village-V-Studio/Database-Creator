@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TextIO, cast
 from zoneinfo import ZoneInfo
 
 from dbc.core.security import secure_path
@@ -33,7 +34,7 @@ class LogManager:
     LOG_DIR = Path("logs")
     LATEST_LOG = LOG_DIR / "latest.log"
     _lock = threading.Lock()
-    _log_file = None
+    _log_file: TextIO | None = None
     _log_level = "warn"
     _main_thread_id: int | None = None
     _current_log_date: datetime.date | None = None
@@ -57,9 +58,10 @@ class LogManager:
                 os.environ.pop("TZ", None)
             else:
                 os.environ["TZ"] = _INITIAL_TZ_ENV
-            if hasattr(time, "tzset"):
+            tzset_fn = getattr(time, "tzset", None)
+            if callable(tzset_fn):
                 try:
-                    time.tzset()
+                    tzset_fn()
                 except Exception:
                     pass
             cls._zone_info = datetime.datetime.now().astimezone().tzinfo or _INITIAL_LOCAL_TZ
@@ -67,9 +69,10 @@ class LogManager:
 
         zi = ZoneInfo("UTC") if tz.upper() == "UTC" else ZoneInfo(tz)
         os.environ["TZ"] = tz
-        if hasattr(time, "tzset"):
+        tzset_fn = getattr(time, "tzset", None)
+        if callable(tzset_fn):
             try:
-                time.tzset()
+                tzset_fn()
             except Exception:
                 pass
         cls._zone_info = zi
@@ -182,8 +185,8 @@ class LogManager:
 
             cls._log_file = open(cls.LATEST_LOG, "a", encoding="utf-8", buffering=1)
             secure_path(cls.LATEST_LOG, is_dir=False)
-            sys.stdout = _DualStream(sys.__stdout__, is_err=False)
-            sys.stderr = _DualStream(sys.__stderr__, is_err=True)
+            sys.stdout = cast(TextIO, _DualStream(sys.__stdout__, is_err=False))
+            sys.stderr = cast(TextIO, _DualStream(sys.__stderr__, is_err=True))
         except Exception as e:
             print(f"Failed to initialize file logger: {e}", file=sys.__stderr__)
 
@@ -265,8 +268,9 @@ class _DualStream:
             return 0
 
         with LogManager._lock:
-            self.console_stream.write(message)
-            self.console_stream.flush()
+            if self.console_stream is not None:
+                self.console_stream.write(message)
+                self.console_stream.flush()
 
             if (
                 LogManager.in_prompt
@@ -286,7 +290,8 @@ class _DualStream:
 
     def flush(self) -> None:
         with LogManager._lock:
-            self.console_stream.flush()
+            if self.console_stream is not None:
+                self.console_stream.flush()
             if LogManager._log_file:
                 LogManager._log_file.flush()
 

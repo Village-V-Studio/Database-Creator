@@ -41,24 +41,10 @@ jobs:
             echo "tag_name=v$PROJECT_VER" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Get Previous Tag
-        id: previoustag
-        env:
-          TAG_NAME: ${{ steps.tag.outputs.tag_name }}
-        run: |
-          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
-            PREV_TAG=$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || echo "")
-          else
-            PREV_TAG=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "")
-          fi
-          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
-
       - name: Generate Release Notes
         id: release_notes
         env:
           TAG_NAME: ${{ steps.tag.outputs.tag_name }}
-          PREV_TAG: ${{ steps.previoustag.outputs.prev_tag }}
-          REPO: ${{ github.repository }}
         run: |
           DELIM="EOF_$(openssl rand -hex 12)"
           {
@@ -67,11 +53,7 @@ jobs:
             echo ""
             echo "### Included Distributions:"
             echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries)"
-            echo "- \`DBC.pyz\` — **Python Edition** (Python 3.11+, universal cross-platform ZipApp)"
-            if [ -n "$PREV_TAG" ]; then
-              echo ""
-              echo "**Full Changelog**: https://github.com/${REPO}/compare/${PREV_TAG}...${TAG_NAME}"
-            fi
+            echo "- \`DBC.pyz\` — **Python Edition** (Python 3.10+, universal cross-platform ZipApp)"
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
@@ -88,7 +70,8 @@ jobs:
           PROJECT_VER: ${{ steps.project_version.outputs.version }}
         run: |
           cd java
-          mvn clean package -Drevision="$PROJECT_VER"
+          mvn -B clean package -Drevision="$PROJECT_VER"
+          python3 -c 'import zipfile; names=set(zipfile.ZipFile("target/DBC.jar").namelist()); assert "LICENSE" in names and "VERSION" in names, "Missing LICENSE or VERSION in DBC.jar"'
           cp target/DBC.jar ../DBC.jar
 
       - name: Set up Python 3.11
@@ -100,7 +83,10 @@ jobs:
         run: |
           cd python
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt ruff pyright
+          python -W error -m compileall -q -f dbc tests build_pyz.py
+          ruff check .
+          pyright
           python -m unittest discover -s tests -v
           python build_pyz.py
           python -c 'import zipfile; z=zipfile.ZipFile("DBC.pyz"); names=set(z.namelist()); assert "LICENSE" in names and "VERSION" in names, "Missing LICENSE or VERSION"'

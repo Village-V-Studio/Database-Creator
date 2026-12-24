@@ -74,13 +74,14 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
     if len(str(candidate)) <= 96:
         return candidate
 
-    uid = os.geteuid() if hasattr(os, "geteuid") else 0
+    geteuid_fn = getattr(os, "geteuid", None)
+    uid = int(geteuid_fn()) if callable(geteuid_fn) else 0
     tmp_run_dir = Path(tempfile.gettempdir()) / f"dbc_{uid}"
     if tmp_run_dir.is_symlink():
         raise PermissionError(f"Refusing symlinked temp socket directory: {tmp_run_dir}")
     if not tmp_run_dir.exists():
         tmp_run_dir.mkdir(parents=True, exist_ok=True)
-    elif hasattr(os, "geteuid") and tmp_run_dir.lstat().st_uid != uid:
+    elif callable(geteuid_fn) and tmp_run_dir.lstat().st_uid != uid:
         raise PermissionError(f"Temp socket directory is not owned by current user: {tmp_run_dir}")
     if os.name != "nt":
         os.chmod(tmp_run_dir, 0o700)
@@ -147,8 +148,8 @@ def mariadb_client_auth(
         env["MYSQL_PWD"] = password
         added_pwd = True
     args = ["--no-defaults"]
-    if has_ca:
-        args.append(f"--ssl-ca={Path(ssl_ca).resolve()}")  # type: ignore[arg-type]
+    if ssl_ca is not None and has_ca:
+        args.append(f"--ssl-ca={Path(ssl_ca).resolve()}")
         if not ssl_verify_server_cert:
             args.append("--ssl-verify-server-cert=0")
     try:

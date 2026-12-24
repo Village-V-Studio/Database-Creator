@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable, List
+from typing import Any, Callable, List
 
 from dbc.config.manager import AppConfig, ConfigManager, DatabaseConfig
 from dbc.core.backup_manager import BackupManager
@@ -14,6 +14,11 @@ from dbc.core.log_manager import LogManager
 from dbc.core.tls_manager import CertInfo, TlsBundle, TlsManager
 from dbc.core.trash_manager import DeleteOutcome, TrashManager
 
+PromptSession: Any
+Completer: Any
+Completion: Any
+create_output: Any
+patch_stdout: Any
 try:
     from prompt_toolkit import PromptSession  # pyright: ignore[reportMissingImports]
     from prompt_toolkit.completion import Completer, Completion  # pyright: ignore[reportMissingImports]

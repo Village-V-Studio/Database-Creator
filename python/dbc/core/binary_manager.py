@@ -304,7 +304,7 @@ class BinaryManager:
                     for f in d.iterdir():
                         if f.is_file():
                             try:
-                                f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | stat.S_IRUSR)
+                                f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
                             except Exception:
                                 pass
 
@@ -472,7 +472,8 @@ class BinaryManager:
         if not cls.is_linux():
             return False
         try:
-            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            geteuid_fn = getattr(os, "geteuid", None)
+            is_root = callable(geteuid_fn) and geteuid_fn() == 0
             prefix: list[str] = []
             if not is_root:
                 if shutil.which("sudo"):

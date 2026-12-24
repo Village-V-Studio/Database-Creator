@@ -13,14 +13,16 @@ import time
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
+pyzipper: Any
 try:
     import pyzipper  # pyright: ignore[reportMissingImports]
     pyzipper.AESZipFile
 except (ImportError, OSError, Exception):
     pyzipper = None
 
+paramiko: Any
 try:
     import paramiko  # pyright: ignore[reportMissingModuleSource,reportMissingImports]
 except ImportError:
@@ -472,7 +474,7 @@ class BackupManager:
                     ssl_ca=target.ssl_ca,
                     ssl_verify_server_cert=target.verify_server_cert,
                 ) as (auth_args, pass_fds), open(sql_dump, "wb") as dump_out:
-                    run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+                    run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
                     res = subprocess.run(
                         [
                             str(mysqldump_exe.resolve()),

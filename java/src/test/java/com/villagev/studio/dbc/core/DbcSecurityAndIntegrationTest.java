@@ -303,6 +303,19 @@ public class DbcSecurityAndIntegrationTest {
     }
 
     @Test
+    void testVersionFileMatchesPomRevision() throws Exception {
+        String version = Files.readString(Path.of("..", "VERSION")).trim();
+        assertTrue(version.matches("^\\d+\\.\\d+\\.\\d+(-[a-zA-Z0-9.]+)?$"),
+                "Invalid semantic version in VERSION: " + version);
+        String pom = Files.readString(Path.of("pom.xml"));
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("<revision>([^<]+)</revision>")
+                .matcher(pom);
+        assertTrue(m.find(), "Missing <revision> element in java/pom.xml");
+        assertEquals(version, m.group(1).trim(), "VERSION file and java/pom.xml <revision> must match");
+    }
+
+    @Test
     void testEmbeddedMariaDbAuthHardeningBackupAndPasswordRotation(@TempDir Path tempDir) throws Exception {
         String javaBin = Path.of(System.getProperty("java.home"), "bin",
                 BinaryManager.isWindows() ? "java.exe" : "java").toString();

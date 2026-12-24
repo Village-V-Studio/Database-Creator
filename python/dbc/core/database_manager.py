@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
 from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
@@ -234,7 +234,7 @@ class DatabaseManager:
                     ssl_ca=target.ssl_ca,
                     ssl_verify_server_cert=target.verify_server_cert,
                 ) as (auth_args, pass_fds):
-                    run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+                    run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
                     res = subprocess.run(
                         [
                             str(mysqladmin.resolve()),
@@ -461,7 +461,7 @@ class DatabaseManager:
                 "-u", admin_user,
                 "-e", sql,
             ]
-            run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+            run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
             res = subprocess.run(
                 cmd,
                 env=env,
@@ -890,7 +890,7 @@ class DatabaseManager:
                                 ssl_ca=target.ssl_ca,
                                 ssl_verify_server_cert=target.verify_server_cert,
                             ) as (auth_args, pass_fds):
-                                run_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
+                                run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
                                 subprocess.run(
                                     [
                                         str(mysqladmin.resolve()),
