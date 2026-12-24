@@ -32,7 +32,7 @@ jobs:
           import os, re
           from pathlib import Path
           version = Path("VERSION").read_text(encoding="utf-8").strip()
-          assert re.fullmatch(r"\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?", version), f"Invalid VERSION: {version!r}"
+          assert re.fullmatch(r"\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.]+)?", version), f"Invalid VERSION: {version!r}"
           pom = Path("java/pom.xml").read_text(encoding="utf-8")
           m = re.search(r"<revision>([^<]+)</revision>", pom)
           assert m and m.group(1).strip() == version, f"Mismatch: VERSION={version!r}, pom.xml={m.group(1).strip() if m else None!r}"

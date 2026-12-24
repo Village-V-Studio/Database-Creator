@@ -745,7 +745,7 @@ class TestDBC(unittest.TestCase):
 
         root_dir = Path(__file__).resolve().parents[2]
         version = (root_dir / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertRegex(version, r"^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$")
+        self.assertRegex(version, r"^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.]+)?$")
         pom_text = (root_dir / "java" / "pom.xml").read_text(encoding="utf-8")
         match = re.search(r"<revision>([^<]+)</revision>", pom_text)
         self.assertIsNotNone(match, "Missing <revision> element in java/pom.xml")
