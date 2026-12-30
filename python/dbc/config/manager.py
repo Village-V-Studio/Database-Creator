@@ -457,7 +457,7 @@ class ConfigManager:
             drive_token=str(gd_raw.get("drive-token", "")),
             client_id=str(gd_raw.get("client-id", "")),
             client_secret=str(gd_raw.get("client-secret", "")),
-            drive_folder=str(gd_raw.get("drive-folder", "DBC_Backups/")) or "DBC_Backups/",
+            drive_folder=str(gd_raw.get("drive-folder", "DBC_Backups/")).strip() or "DBC_Backups/",
         )
         srv_port = int(srv_raw.get("port", 22))
         if not (1 <= srv_port <= 65535):
@@ -467,7 +467,7 @@ class ConfigManager:
             port=srv_port,
             username=str(srv_raw.get("username", "")).strip(),
             password=str(srv_raw.get("password", "")),
-            remote_folder=str(srv_raw.get("remote-folder", "/backups")) or "/backups",
+            remote_folder=str(srv_raw.get("remote-folder", "/backups")).strip() or "/backups",
         )
         databases: Dict[str, DatabaseConfig] = {}
         for db_name, db_val in dbs_raw.items():
@@ -528,6 +528,61 @@ class ConfigManager:
                     print("Keeping the previous configuration.", file=sys.stderr)
                 return False
 
+    def reload_for_targets(self, raw_targets: str) -> tuple[AppConfig, list[str]] | None:
+        with self._lock:
+            config_file = Path(self.CONFIG_FILE_NAME)
+            if not config_file.exists():
+                self._create_default_config(config_file)
+            if config_file.exists():
+                secure_path(config_file, is_dir=False)
+
+            try:
+                disk_cfg = self._parse_raw_toml(config_file.read_text(encoding="utf-8"))
+            except Exception as e:
+                print(f"Failed to load configuration file: {e}", file=sys.stderr)
+                if self.current_config is None:
+                    print("Critical error during initial startup. Shutting down.", file=sys.stderr)
+                    sys.exit(1)
+                else:
+                    print("Keeping the previous configuration.", file=sys.stderr)
+                return None
+
+            if self.current_config is None:
+                self.current_config = disk_cfg
+                print("Configuration loaded successfully.")
+                resolved_all = [n for n in dict.fromkeys(t.strip() for t in raw_targets.split(",")) if n]
+                return (self.current_config, [n for n in resolved_all if n in disk_cfg.databases])
+
+            resolved: list[str] = []
+            for raw in raw_targets.split(","):
+                name = raw.strip()
+                if not name or name in resolved:
+                    continue
+                if name in self.current_config.databases or name in disk_cfg.databases:
+                    resolved.append(name)
+                else:
+                    print(f"Database '{name}' not found in config. Skipping.")
+
+            merged_dbs = dict(self.current_config.databases)
+            for name in resolved:
+                if name in disk_cfg.databases:
+                    merged_dbs[name] = disk_cfg.databases[name]
+                else:
+                    merged_dbs.pop(name, None)
+
+            self.current_config = AppConfig(
+                time_zone=disk_cfg.time_zone,
+                log_level=disk_cfg.log_level,
+                logs=disk_cfg.logs,
+                backup_type=disk_cfg.backup_type,
+                password=disk_cfg.password,
+                google_drive=disk_cfg.google_drive,
+                server=disk_cfg.server,
+                databases=merged_dbs,
+            )
+            print("Configuration loaded successfully.")
+            return (self.current_config, resolved)
+
     def peek_disk_config(self) -> AppConfig | None:
         with self._lock:
             config_file = Path(self.CONFIG_FILE_NAME)
@@ -559,7 +614,9 @@ class ConfigManager:
                 if self.current_config is None:
                     self.current_config = parsed_updated
                 else:
-                    self.current_config.databases[name] = parsed_updated.databases[name]
+                    new_dbs = dict(self.current_config.databases)
+                    new_dbs[name] = parsed_updated.databases[name]
+                    self.current_config.databases = new_dbs
                 return True
             except Exception as e:
                 print(f"Failed to add database '{name}' to {self.CONFIG_FILE_NAME}: {e}", file=sys.stderr)
@@ -589,7 +646,9 @@ class ConfigManager:
                 if self.current_config is None:
                     self.current_config = parsed_updated
                 else:
-                    self.current_config.databases[name] = parsed_updated.databases[name]
+                    new_dbs = dict(self.current_config.databases)
+                    new_dbs[name] = parsed_updated.databases[name]
+                    self.current_config.databases = new_dbs
                 return True
             except Exception as e:
                 print(f"Failed to update database '{name}' in {self.CONFIG_FILE_NAME}: {e}", file=sys.stderr)
@@ -617,7 +676,9 @@ class ConfigManager:
                 if self.current_config is None:
                     self.current_config = parsed_updated
                 else:
-                    self.current_config.databases.pop(name, None)
+                    new_dbs = dict(self.current_config.databases)
+                    new_dbs.pop(name, None)
+                    self.current_config.databases = new_dbs
                 return True
             except Exception as e:
                 print(f"Failed to remove database '{name}' from {self.CONFIG_FILE_NAME}: {e}", file=sys.stderr)

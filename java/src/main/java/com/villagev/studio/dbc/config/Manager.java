@@ -63,6 +63,93 @@ public class Manager {
         }
     }
 
+    public record TargetedReloadResult(AppConfig config, List<String> resolvedNames) {
+    }
+
+    public TargetedReloadResult reloadForTargets(String rawTargets) {
+        synchronized (configLock) {
+            File configFile = new File(CONFIG_FILE_NAME);
+            if (!configFile.exists()) {
+                createDefaultConfig(configFile);
+            }
+            if (configFile.exists()) {
+                SecurityUtils.secureFile(configFile.toPath());
+            }
+            AppConfig diskConfig;
+            try {
+                diskConfig = tomlMapper.readValue(configFile, AppConfig.class);
+            } catch (Exception e) {
+                System.err.println("Failed to load configuration file: " + e.getMessage());
+                if (this.currentConfig == null) {
+                    System.err.println("Critical error during initial startup. Shutting down.");
+                    System.exit(1);
+                } else {
+                    System.err.println("Keeping the previous configuration.");
+                }
+                return null;
+            }
+
+            if (this.currentConfig == null) {
+                this.currentConfig = diskConfig;
+                System.out.println("Configuration loaded successfully.");
+                List<String> resolvedInitial = new ArrayList<>();
+                if (rawTargets != null) {
+                    for (String raw : rawTargets.split(",")) {
+                        String name = raw.trim();
+                        if (name.isEmpty() || resolvedInitial.contains(name)) {
+                            continue;
+                        }
+                        if (diskConfig.getDatabases().containsKey(name)) {
+                            resolvedInitial.add(name);
+                        } else {
+                            System.out.println("Database '" + name + "' not found in config. Skipping.");
+                        }
+                    }
+                }
+                return new TargetedReloadResult(this.currentConfig, resolvedInitial);
+            }
+
+            List<String> resolved = new ArrayList<>();
+            if (rawTargets != null) {
+                for (String raw : rawTargets.split(",")) {
+                    String name = raw.trim();
+                    if (name.isEmpty() || resolved.contains(name)) {
+                        continue;
+                    }
+                    if (this.currentConfig.getDatabases().containsKey(name)
+                            || diskConfig.getDatabases().containsKey(name)) {
+                        resolved.add(name);
+                    } else {
+                        System.out.println("Database '" + name + "' not found in config. Skipping.");
+                    }
+                }
+            }
+
+            var mergedDbs = new LinkedHashMap<>(this.currentConfig.getDatabases());
+            for (String name : resolved) {
+                if (diskConfig.getDatabases().containsKey(name)) {
+                    mergedDbs.put(name, diskConfig.getDatabases().get(name));
+                } else {
+                    mergedDbs.remove(name);
+                }
+            }
+
+            AppConfig merged = new AppConfig();
+            merged.setTimeZone(diskConfig.getTimeZone());
+            merged.setLogLevel(diskConfig.getLogLevel());
+            merged.setLogs(diskConfig.isLogs());
+            merged.setBackupType(diskConfig.getBackupType());
+            merged.setPassword(diskConfig.getPassword());
+            merged.setGoogleDrive(diskConfig.getGoogleDrive());
+            merged.setServer(diskConfig.getServer());
+            merged.setDatabases(mergedDbs);
+
+            this.currentConfig = merged;
+            System.out.println("Configuration loaded successfully.");
+            return new TargetedReloadResult(merged, resolved);
+        }
+    }
+
     public AppConfig peekDiskConfig() throws IOException {
         synchronized (configLock) {
             File configFile = new File(CONFIG_FILE_NAME);

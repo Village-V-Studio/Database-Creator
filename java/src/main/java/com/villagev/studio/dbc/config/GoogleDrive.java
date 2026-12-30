@@ -55,6 +55,6 @@ public class GoogleDrive {
     }
 
     public void setDriveFolder(String driveFolder) {
-        this.driveFolder = driveFolder != null && !driveFolder.isBlank() ? driveFolder : "DBC_Backups/";
+        this.driveFolder = driveFolder != null && !driveFolder.isBlank() ? driveFolder.trim() : "DBC_Backups/";
     }
 }

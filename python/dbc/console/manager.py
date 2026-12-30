@@ -269,79 +269,108 @@ class ConsoleManager:
             if targets is not None:
                 names = self._resolve_db_names(targets, config)
                 if names:
-                    self._submit_backup(
-                        lambda names=names, cfg=config: [
-                            self.backup_manager.run_backup(n, cfg.databases[n], cfg, True) for n in names
-                        ]
-                    )
-                    print("Backup process started in background...")
+                    items = [(n, config.databases[n]) for n in names if n in config.databases]
+                    if items:
+                        self._submit_backup(
+                            lambda items=items, cfg=config: [
+                                self.backup_manager.run_backup(n, db_c, cfg, True) for n, db_c in items
+                            ]
+                        )
+                        print("Backup process started in background...")
         elif action == "reload":
             print("Reloading configuration...")
-            if not self.config_manager.load_config():
-                return True
-            new_config = self.config_manager.get_config()
-            if new_config.time_zone:
-                try:
-                    LogManager.apply_time_zone(new_config.time_zone)
-                except Exception:
-                    print(
-                        f"[WARNING] Invalid time-zone in config.toml: '{new_config.time_zone}' — keeping previous timezone."
-                    )
-            LogManager.update_config(new_config.logs, new_config.log_level)
-            LogManager.debug(f"Log level updated to: {new_config.log_level.upper()}")
+            old_dbs = dict(config.databases)
             if targets is not None:
-                for name in self._resolve_db_names(targets, config, new_config):
-                    if name not in config.databases:
-                        print(f"Starting new database: {name}...")
-                        self.db_manager.start_database(name, new_config.databases[name])
-                    elif name not in new_config.databases:
+                reload_res = self.config_manager.reload_for_targets(targets)
+                if reload_res is None:
+                    return True
+                new_config, resolved_names = reload_res
+                if new_config.time_zone:
+                    try:
+                        LogManager.apply_time_zone(new_config.time_zone)
+                    except Exception:
+                        print(
+                            f"[WARNING] Invalid time-zone in config.toml: '{new_config.time_zone}' "
+                            "— keeping previous timezone."
+                        )
+                LogManager.update_config(new_config.logs, new_config.log_level)
+                LogManager.debug(f"Log level updated to: {new_config.log_level.upper()}")
+                for name in resolved_names:
+                    was_running = self.db_manager.is_running(name)
+                    if name not in new_config.databases:
                         print(f"Database {name} was removed from config. Stopping it.")
-                        if self.db_manager.is_running(name):
+                        if was_running:
                             self.db_manager.stop_database(name)
                     else:
-                        baseline = (
-                            self.db_manager.get_active_config(name)
-                            if self.db_manager.is_running(name)
-                            else None
-                        )
-                        if baseline is None:
-                            baseline = config.databases[name]
-                        tls_files_changed = (
-                            self.db_manager.is_running(name)
-                            and self.db_manager.has_active_tls_files_changed(name)
-                        )
-                        if self._is_db_config_changed(baseline, new_config.databases[name]) or tls_files_changed:
-                            reason = "TLS certificates changed" if tls_files_changed else "config changed"
-                            print(f"Reloading database: {name} ({reason})...")
-                            if self.db_manager.is_running(name):
+                        new_db_cfg = new_config.databases[name]
+                        if was_running:
+                            baseline = self.db_manager.get_active_config(name) or old_dbs.get(name)
+                            tls_files_changed = self.db_manager.has_active_tls_files_changed(name)
+                            if (
+                                baseline is None
+                                or self._is_db_config_changed(baseline, new_db_cfg)
+                                or tls_files_changed
+                            ):
+                                reason = "TLS certificates changed" if tls_files_changed else "config changed"
+                                print(f"Reloading database: {name} ({reason})...")
                                 self.db_manager.stop_database(name)
-                            self.db_manager.start_database(name, new_config.databases[name])
+                                self.db_manager.start_database(name, new_db_cfg)
+                            else:
+                                print(f"Database {name} config unchanged. Skipping.")
                         else:
-                            print(f"Database {name} config unchanged. Skipping.")
+                            old_db_cfg = old_dbs.get(name)
+                            should_auto_start = new_db_cfg.auto_start and (
+                                old_db_cfg is None or not old_db_cfg.auto_start
+                            )
+                            if should_auto_start:
+                                if old_db_cfg is None:
+                                    print(f"Starting new database: {name}...")
+                                else:
+                                    print(f"Starting database: {name} (auto-start enabled)...")
+                                self.db_manager.start_database(name, new_db_cfg)
+                            else:
+                                print(f"Configuration reloaded for stopped database '{name}'.")
             else:
-                for old_name in config.databases:
+                if not self.config_manager.load_config():
+                    return True
+                new_config = self.config_manager.get_config()
+                if new_config.time_zone:
+                    try:
+                        LogManager.apply_time_zone(new_config.time_zone)
+                    except Exception:
+                        print(
+                            f"[WARNING] Invalid time-zone in config.toml: '{new_config.time_zone}' "
+                            "— keeping previous timezone."
+                        )
+                LogManager.update_config(new_config.logs, new_config.log_level)
+                LogManager.debug(f"Log level updated to: {new_config.log_level.upper()}")
+                candidates = list(dict.fromkeys([*old_dbs.keys(), *self.db_manager.get_running_names()]))
+                for old_name in candidates:
                     if old_name not in new_config.databases:
                         print(f"Database {old_name} was removed from config. Stopping it.")
                         if self.db_manager.is_running(old_name):
                             self.db_manager.stop_database(old_name)
                 for name, new_db_cfg in new_config.databases.items():
-                    is_running = self.db_manager.is_running(name)
-                    if new_db_cfg.auto_start or is_running:
-                        baseline = self.db_manager.get_active_config(name) if is_running else None
-                        if baseline is None:
-                            baseline = config.databases.get(name)
-                        tls_files_changed = is_running and self.db_manager.has_active_tls_files_changed(name)
-                        if name not in config.databases:
-                            print(f"Starting new database: {name}...")
-                            self.db_manager.start_database(name, new_db_cfg)
-                        elif (baseline is not None and self._is_db_config_changed(baseline, new_db_cfg)) or tls_files_changed:
+                    was_running = self.db_manager.is_running(name)
+                    if was_running:
+                        baseline = self.db_manager.get_active_config(name) or old_dbs.get(name)
+                        tls_files_changed = self.db_manager.has_active_tls_files_changed(name)
+                        if (
+                            baseline is None
+                            or self._is_db_config_changed(baseline, new_db_cfg)
+                            or tls_files_changed
+                        ):
                             reason = "TLS certificates changed" if tls_files_changed else "config changed"
                             print(f"Reloading database: {name} ({reason})...")
-                            if is_running:
-                                self.db_manager.stop_database(name)
+                            self.db_manager.stop_database(name)
                             self.db_manager.start_database(name, new_db_cfg)
-                        elif not is_running and new_db_cfg.auto_start and not config.databases[name].auto_start:
-                            print(f"Starting database: {name} (auto-start enabled)...")
+                    else:
+                        old_db_cfg = old_dbs.get(name)
+                        if new_db_cfg.auto_start and (old_db_cfg is None or not old_db_cfg.auto_start):
+                            if old_db_cfg is None:
+                                print(f"Starting new database: {name}...")
+                            else:
+                                print(f"Starting database: {name} (auto-start enabled)...")
                             self.db_manager.start_database(name, new_db_cfg)
         elif action == "status":
             print("\n--------------------------------------------------------------------------------")
@@ -443,9 +472,9 @@ class ConsoleManager:
             while True:
                 raw_user = self._prompt_line("Username [root]: ").strip()
                 username = raw_user or "root"
-                if re.fullmatch(r"[a-zA-Z0-9_]+", username):
+                if len(username) <= 80 and re.fullmatch(r"[a-zA-Z0-9_]+", username):
                     break
-                print("Username must only contain alphanumeric characters and underscores.")
+                print("Username must be 1-80 alphanumeric characters or underscores.")
 
             while True:
                 pw1 = self._prompt_password("Password: ")
@@ -692,7 +721,7 @@ class ConsoleManager:
                 return
             else:
                 positional.append(tok.strip())
-        if not positional or len(positional) > 2:
+        if not positional:
             print("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]")
             return
 
@@ -702,31 +731,57 @@ class ConsoleManager:
                 target_arg, subcmd = "all", positional[0].lower()
             else:
                 target_arg, subcmd = positional[0], "status"
+        elif positional[-1].lower() in subcommands:
+            subcmd = positional[-1].lower()
+            target_arg = ",".join(positional[:-1])
+        elif positional[0].lower() in subcommands:
+            subcmd = positional[0].lower()
+            target_arg = ",".join(positional[1:])
+        elif len(positional) == 2 and "," not in positional[0] and "," not in positional[1]:
+            print(f"Unknown TLS subcommand '{positional[1]}'. Expected: status, init, or rotate.")
+            return
+        elif "," in "".join(positional):
+            target_arg = ",".join(positional)
+            subcmd = "status"
         else:
-            p0, p1 = positional
-            if p1.lower() in subcommands:
-                target_arg, subcmd = p0, p1.lower()
-            elif p0.lower() in subcommands:
-                subcmd, target_arg = p0.lower(), p1
-            else:
-                print(f"Unknown TLS subcommand '{p1}'. Expected: status, init, or rotate.")
-                return
+            print("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]")
+            return
 
         config = self.config_manager.get_config()
+        disk_config: AppConfig | None = None
+        if subcmd == "init":
+            try:
+                disk_config = self.config_manager.peek_disk_config()
+            except Exception as e:
+                print(f"[ERROR] config.toml currently has syntax errors or cannot be read: {e}", file=sys.stderr)
+                print("Please fix or finish saving config.toml before initializing TLS.", file=sys.stderr)
+                return
+        else:
+            try:
+                disk_config = self.config_manager.peek_disk_config()
+            except Exception:
+                disk_config = None
+
         if target_arg.lower() == "all":
-            target_names = list(config.databases.keys())
+            source_dbs = disk_config.databases if disk_config is not None else config.databases
+            target_names = list(source_dbs.keys())
             if not target_names:
                 print("No databases configured in config.toml.")
                 return
         else:
-            target_names = self._resolve_db_names(target_arg, config)
+            target_names = self._resolve_db_names(target_arg, config, disk_config)
             if not target_names:
                 return
 
         tls_manager = self.db_manager.tls_manager
         if subcmd == "status":
             for name in target_names:
-                st = tls_manager.describe_database_tls_status(name, config.databases[name])
+                db_cfg = (
+                    disk_config.databases[name]
+                    if (disk_config is not None and name in disk_config.databases)
+                    else config.databases[name]
+                )
+                st = tls_manager.describe_database_tls_status(name, db_cfg)
                 print(f"\n[TLS] Database: {st.db_name}")
                 print(f"  Enabled:       {'YES' if st.enabled else 'NO'}")
                 print(f"  Mode:          {'Custom PEM' if st.custom_certs else 'Managed (Shared Root CA)'}")
@@ -747,14 +802,13 @@ class ConsoleManager:
                     print(f"  Client Key:    {self._format_file_status(st.client_key_path)}")
             print()
         elif subcmd == "init":
-            try:
-                self.config_manager.peek_disk_config()
-            except Exception as e:
-                print(f"[ERROR] config.toml currently has syntax errors or cannot be read: {e}", file=sys.stderr)
-                print("Please fix or finish saving config.toml before initializing TLS.", file=sys.stderr)
-                return
             for name in target_names:
-                updated = config.databases[name].copy()
+                base_cfg = (
+                    disk_config.databases[name]
+                    if (disk_config is not None and name in disk_config.databases)
+                    else config.databases[name]
+                )
+                updated = base_cfg.copy()
                 updated.ssl = True
                 try:
                     bundle = tls_manager.ensure_database_tls(name, updated)
@@ -770,17 +824,23 @@ class ConsoleManager:
         elif subcmd == "rotate":
             managed_rotated = 0
             for name in target_names:
+                base_cfg = (
+                    disk_config.databases[name]
+                    if (disk_config is not None and name in disk_config.databases)
+                    else config.databases[name]
+                )
                 try:
                     bundle = tls_manager.rotate_database_tls(
                         name,
-                        config.databases[name],
+                        base_cfg,
                         rotate_shared_client=False,
                         per_db_client=per_db_client,
                     )
                     managed_rotated += 1
                     if not bundle.custom_certs:
                         self._print_client_cert_paths(bundle)
-                    print(f"  -> Run 'reload {name}' to apply rotated certificates to the running database.")
+                    if self.db_manager.is_running(name):
+                        print(f"  -> Run 'reload {name}' to apply rotated certificates to the running database.")
                 except Exception as e:
                     print(f"[ERROR] Failed to rotate TLS certificates for '{name}': {e}", file=sys.stderr)
             if rotate_shared_client and managed_rotated > 0:
@@ -826,8 +886,8 @@ class ConsoleManager:
 
     @staticmethod
     def _validate_new_db_name(name: str, config: AppConfig, disk_config: AppConfig | None = None) -> bool:
-        if not name or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
-            print("Invalid database name. Only letters, numbers, hyphens, and underscores are allowed.")
+        if not name or len(name) > 64 or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            print("Invalid database name. Use 1-64 letters, numbers, hyphens, or underscores.")
             return False
         if name in config.databases or (disk_config is not None and name in disk_config.databases):
             print(f"Database '{name}' already exists in config.toml.")

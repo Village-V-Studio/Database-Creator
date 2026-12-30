@@ -332,6 +332,50 @@ public class CreateDeleteTrashTest {
                 if (!Files.isRegularFile(workDir.resolve("databases/tlsdb/certs/client-cert.pem"))) {
                     throw new AssertionError("Per-DB client cert was not created by --per-db-client");
                 }
+
+                // 7. tls init preserves unreloaded disk edits; tls supports comma+space targets;
+                //    targeted reload preserves un-reloaded DB diffs; stopped auto-start DB stays stopped
+                String beforeTlsInitEdit = Files.readString(cfgPath, StandardCharsets.UTF_8);
+                String editedForInit = beforeTlsInitEdit + "\n[database.r1]\n"
+                        + "ip = \"127.0.0.1\"\nport = 3395\nusername = \"u1\"\npassword = \"p1\"\nauto-start = false\n"
+                        + "\n[database.r2]\n"
+                        + "ip = \"127.0.0.1\"\nport = 3396\nusername = \"u2\"\npassword = \"p2\"\nauto-start = false\n";
+                Files.writeString(cfgPath, editedForInit, StandardCharsets.UTF_8);
+                console.processCommand("reload", createPrompt);
+
+                String editedDisk = editedForInit.replace("password = \"p1\"", "password = \"disk_pw\"")
+                        + "\n[database.r3]\n"
+                        + "ip = \"127.0.0.1\"\nport = 3397\nusername = \"u3\"\npassword = \"p3\"\nauto-start = false\n";
+                Files.writeString(cfgPath, editedDisk, StandardCharsets.UTF_8);
+                console.processCommand("tls r1 init", createPrompt);
+                AppConfig diskAfterInit = configManager.peekDiskConfig();
+                DatabaseConfig r1Disk = diskAfterInit.getDatabases().get("r1");
+                if (r1Disk == null || !r1Disk.isSsl() || !"disk_pw".equals(new String(r1Disk.getPassword()))) {
+                    throw new AssertionError("tls r1 init did not preserve unreloaded disk password edit");
+                }
+                console.processCommand("tls r1, r2 status", createPrompt);
+
+                // Remove r2 from disk and run targeted reload r1: r2 must remain in currentConfig until global reload
+                String removedR2 = com.villagev.studio.dbc.config.Manager.removeDatabaseSectionFromToml(
+                        Files.readString(cfgPath, StandardCharsets.UTF_8), "r2");
+                Files.writeString(cfgPath, removedR2, StandardCharsets.UTF_8);
+                console.processCommand("reload r1", createPrompt);
+                if (!configManager.getConfig().getDatabases().containsKey("r2")) {
+                    throw new AssertionError("Targeted reload r1 prematurely dropped unreloaded DB r2");
+                }
+                if (configManager.getConfig().getDatabases().containsKey("r3")) {
+                    throw new AssertionError("Targeted reload r1 prematurely leaked unreloaded DB r3");
+                }
+                if (!"disk_pw".equals(new String(configManager.getConfig().getDatabases().get("r1").getPassword()))) {
+                    throw new AssertionError("Targeted reload r1 did not update r1 in memory");
+                }
+                console.processCommand("reload", createPrompt);
+                if (configManager.getConfig().getDatabases().containsKey("r2")) {
+                    throw new AssertionError("Global reload did not remove r2");
+                }
+                if (!configManager.getConfig().getDatabases().containsKey("r3")) {
+                    throw new AssertionError("Global reload did not load r3");
+                }
             } finally {
                 dbManager.stopAll();
             }

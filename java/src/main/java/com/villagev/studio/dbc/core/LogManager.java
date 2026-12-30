@@ -9,12 +9,14 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 import org.jline.reader.LineReader;
 
 public class LogManager {
@@ -39,6 +41,7 @@ public class LogManager {
     private static volatile String currentLogLevel = "warn";
     private static volatile LocalDate currentLogDate;
     private static volatile boolean logsEnabled = false;
+    private static volatile boolean localTimeZoneConfigured = true;
 
     public static ZoneId resolveZoneId(String configuredTimeZone) {
         if (configuredTimeZone == null || configuredTimeZone.isBlank()
@@ -46,6 +49,42 @@ public class LogManager {
             return INITIAL_SYSTEM_ZONE;
         }
         return ZoneId.of(configuredTimeZone.trim());
+    }
+
+    public static ZoneId applyTimeZone(String configuredTimeZone) {
+        ZoneId zoneId = resolveZoneId(configuredTimeZone);
+        TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
+        localTimeZoneConfigured = configuredTimeZone == null || configuredTimeZone.isBlank()
+                || configuredTimeZone.trim().equalsIgnoreCase("local");
+        return zoneId;
+    }
+
+    public static boolean isLocalTimeZoneConfigured() {
+        return localTimeZoneConfigured;
+    }
+
+    public static String getMariadbTimezoneArg() {
+        ZoneId zone = ZoneId.systemDefault();
+        String id = zone.getId();
+        boolean isFixedOffset = id.startsWith("+") || id.startsWith("-")
+                || id.startsWith("GMT+") || id.startsWith("GMT-")
+                || id.startsWith("UTC+") || id.startsWith("UTC-")
+                || id.startsWith("UT+") || id.startsWith("UT-");
+        if ((BinaryManager.isWindows() && !localTimeZoneConfigured) || isFixedOffset) {
+            int totalSeconds = zone.getRules().getOffset(Instant.now()).getTotalSeconds();
+            int totalMin = totalSeconds / 60;
+            char sign = totalMin >= 0 ? '+' : '-';
+            int absMin = Math.abs(totalMin);
+            return String.format(Locale.ROOT, "--default-time-zone=%c%02d:%02d", sign, absMin / 60, absMin % 60);
+        }
+        return null;
+    }
+
+    public static void configureProcessTimezone(Map<String, String> env) {
+        if (env == null || BinaryManager.isWindows() || localTimeZoneConfigured || getMariadbTimezoneArg() != null) {
+            return;
+        }
+        env.put("TZ", ZoneId.systemDefault().getId());
     }
 
     public static void setLineReader(LineReader reader) {

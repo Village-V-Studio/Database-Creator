@@ -48,6 +48,6 @@ public class ServerConfig {
     }
 
     public void setRemoteFolder(String remoteFolder) {
-        this.remoteFolder = remoteFolder != null && !remoteFolder.isBlank() ? remoteFolder : "/backups";
+        this.remoteFolder = remoteFolder != null && !remoteFolder.isBlank() ? remoteFolder.trim() : "/backups";
     }
 }

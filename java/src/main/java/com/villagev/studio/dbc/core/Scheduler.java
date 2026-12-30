@@ -89,23 +89,36 @@ public class Scheduler {
                     continue;
                 }
 
+                boolean hasPending = backupManager.hasPendingUpload(dbName);
                 Instant lastBackup = lastBackupTimes.get(dbName);
-                if (lastBackup == null) {
+                if (lastBackup == null || hasPending) {
                     Instant diskLastBackup = backupManager.getLatestBackupTime(dbName);
-                    if (diskLastBackup != null) {
+                    if (diskLastBackup != null && (lastBackup == null || diskLastBackup.isAfter(lastBackup))) {
                         lastBackup = diskLastBackup;
                         lastBackupTimes.put(dbName, diskLastBackup);
                     }
                 }
 
                 long intervalMinutes = Math.max(1, dbConfig.getBackupInterval()) * 60L;
-                if (lastBackup == null || Duration.between(lastBackup, now).toMinutes() >= intervalMinutes) {
+                boolean dueFullBackup = lastBackup == null
+                        || Duration.between(lastBackup, now).toMinutes() >= intervalMinutes;
+                boolean dueUploadRetry = !dueFullBackup && hasPending;
+                if (dueFullBackup || dueUploadRetry) {
                     if (activeBackups.add(dbName)) {
                         backupExecutor.submit(() -> {
                             try {
-                                boolean success = backupManager.runBackup(dbName, dbConfig, config, false);
-                                if (success) {
-                                    lastBackupTimes.put(dbName, Instant.now());
+                                if (dueFullBackup) {
+                                    boolean success = backupManager.runBackup(dbName, dbConfig, config, false);
+                                    if (success) {
+                                        lastBackupTimes.put(dbName, Instant.now());
+                                    } else if (backupManager.hasPendingUpload(dbName)) {
+                                        Instant diskAfter = backupManager.getLatestBackupTime(dbName);
+                                        if (diskAfter != null) {
+                                            lastBackupTimes.put(dbName, diskAfter);
+                                        }
+                                    }
+                                } else {
+                                    backupManager.retryPendingUpload(dbName, config);
                                 }
                             } finally {
                                 lastAttemptTimes.put(dbName, Instant.now());

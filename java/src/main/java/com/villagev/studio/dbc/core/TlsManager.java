@@ -148,9 +148,10 @@ public class TlsManager {
     }
 
     public static void validateDbName(String dbName) {
-        if (dbName == null || !DB_NAME_PATTERN.matcher(dbName).matches()) {
+        if (dbName == null || dbName.length() > 64 || !DB_NAME_PATTERN.matcher(dbName).matches()) {
             throw new IllegalArgumentException(
-                    "Invalid database name for TLS: '" + dbName + "'. Only letters, numbers, hyphens, and underscores are allowed.");
+                    "Invalid database name for TLS: '" + dbName
+                            + "'. Only 1-64 letters, numbers, hyphens, and underscores are allowed.");
         }
     }
 
@@ -915,6 +916,9 @@ public class TlsManager {
             SecurityUtils.secureFile(tmpKey);
             SecurityUtils.secureFile(tmpCert);
             String safeCn = commonName.replaceAll("[^a-zA-Z0-9._-]", "_");
+            if (safeCn.length() > 64) {
+                safeCn = safeCn.substring(0, 64);
+            }
             Files.writeString(tmpReqCnf,
                     "[req]\n"
                             + "distinguished_name = dn\n"

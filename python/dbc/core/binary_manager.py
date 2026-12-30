@@ -363,6 +363,18 @@ class BinaryManager:
             "/opt/homebrew/bin",
         ]
 
+    @staticmethod
+    def _is_mariadb_share_dir(path: Path) -> bool:
+        if not path.is_dir():
+            return False
+        markers = (
+            path / "fill_help_tables.sql",
+            path / "mysql_system_tables.sql",
+            path / "maria_add_gis_sp_bootstrap.sql",
+            path / "english" / "errmsg.sys",
+        )
+        return any(m.exists() for m in markers)
+
     @classmethod
     def link_system_mariadb(cls, binaries_dir: Path) -> bool:
         ext = ".exe" if cls.is_windows() else ""
@@ -399,10 +411,16 @@ class BinaryManager:
             found = cls._find_exe(*search_names, paths=search_paths)
             if found:
                 cls._safe_link_or_copy(found, bin_dir / target_name)
+                if "my_print_defaults" in target_name:
+                    cls._safe_link_or_copy(found, sbin_dir / target_name)
+                    cls._safe_link_or_copy(found, libexec_dir / target_name)
+                elif "mysqladmin" in target_name or "resolveip" in target_name:
+                    cls._safe_link_or_copy(found, sbin_dir / target_name)
                 if "install-db" in target_name:
                     cls._safe_link_or_copy(found, scripts_dir / target_name)
                     cls._safe_link_or_copy(found, sbin_dir / target_name)
 
+        server_parent = server_exe.parent.parent
         share_candidates = [
             Path("/usr/share/mysql"),
             Path("/usr/share/mariadb"),
@@ -410,7 +428,9 @@ class BinaryManager:
             Path("/usr/local/share/mariadb"),
             Path("/opt/homebrew/share/mariadb"),
             Path("/opt/homebrew/share/mysql"),
-            server_exe.parent.parent / "share",
+            server_parent / "share" / "mysql",
+            server_parent / "share" / "mariadb",
+            server_parent / "share",
         ]
         help_source: Path | None = None
         for sp_path in share_candidates:
@@ -418,7 +438,7 @@ class BinaryManager:
                 if (sp_path / "fill_help_tables.sql").exists():
                     help_source = sp_path
                     break
-                if help_source is None:
+                if help_source is None and cls._is_mariadb_share_dir(sp_path):
                     help_source = sp_path
 
         if help_source is not None:

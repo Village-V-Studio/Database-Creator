@@ -69,25 +69,35 @@ class Scheduler:
                 if last_attempt is not None and (now - last_attempt) / 60.0 < self.RETRY_BACKOFF_MINUTES:
                     continue
 
+                has_pending = self.backup_manager.has_pending_upload(db_name)
                 last_backup = self._last_backup_times.get(db_name)
-                if last_backup is None:
+                if last_backup is None or has_pending:
                     disk_last = self.backup_manager.get_latest_backup_time(db_name)
-                    if disk_last is not None:
+                    if disk_last is not None and (last_backup is None or disk_last > last_backup):
                         last_backup = disk_last
                         self._last_backup_times[db_name] = disk_last
 
                 elapsed_minutes = (now - last_backup) / 60.0 if last_backup is not None else float("inf")
                 interval_minutes = max(1, db_config.backup_interval) * 60.0
-                if elapsed_minutes >= interval_minutes:
+                due_full_backup = last_backup is None or elapsed_minutes >= interval_minutes
+                due_upload_retry = (not due_full_backup) and has_pending
+                if due_full_backup or due_upload_retry:
                     with self._lock:
                         if db_name in self._active_backups or self._stop_event.is_set():
                             continue
                         self._active_backups.add(db_name)
 
-                    def _task(n=db_name, dc=db_config, ac=config):
+                    def _task(n=db_name, dc=db_config, ac=config, full=due_full_backup):
                         try:
-                            if self.backup_manager.run_backup(n, dc, ac, False):
-                                self._last_backup_times[n] = time.time()
+                            if full:
+                                if self.backup_manager.run_backup(n, dc, ac, False):
+                                    self._last_backup_times[n] = time.time()
+                                elif self.backup_manager.has_pending_upload(n):
+                                    disk_after = self.backup_manager.get_latest_backup_time(n)
+                                    if disk_after is not None:
+                                        self._last_backup_times[n] = disk_after
+                            else:
+                                self.backup_manager.retry_pending_upload(n, ac)
                         finally:
                             with self._lock:
                                 self._last_attempt_times[n] = time.time()

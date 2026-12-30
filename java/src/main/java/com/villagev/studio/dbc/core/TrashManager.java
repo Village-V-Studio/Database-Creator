@@ -50,7 +50,7 @@ public class TrashManager {
 
     public DeleteResult deleteDatabaseData(String dbName, DatabaseConfig oldConfig, boolean permanent)
             throws IOException {
-        if (dbName == null || !dbName.matches("^[a-zA-Z0-9_-]+$")) {
+        if (dbName == null || dbName.length() > 64 || !dbName.matches("^[a-zA-Z0-9_-]+$")) {
             throw new IllegalArgumentException("Invalid database name: " + dbName);
         }
 

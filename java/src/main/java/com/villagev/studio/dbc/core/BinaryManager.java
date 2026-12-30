@@ -416,6 +416,16 @@ public class BinaryManager {
         return null;
     }
 
+    private static boolean isMariadbShareDir(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return false;
+        }
+        return new File(dir, "fill_help_tables.sql").exists()
+                || new File(dir, "mysql_system_tables.sql").exists()
+                || new File(dir, "maria_add_gis_sp_bootstrap.sql").exists()
+                || new File(dir, "english/errmsg.sys").exists();
+    }
+
     public static boolean linkSystemMariaDB(File binariesDir) {
         String ext = isWindows() ? ".exe" : "";
         List<String> searchPaths = getSearchPaths();
@@ -490,7 +500,10 @@ public class BinaryManager {
                 "/usr/share/mysql", "/usr/share/mariadb", "/usr/local/share/mysql",
                 "/usr/local/share/mariadb", "/opt/homebrew/share/mariadb", "/opt/homebrew/share/mysql"));
         if (serverParent != null) {
-            shareCandidates.add(new File(serverParent, "share").getAbsolutePath());
+            File spShare = new File(serverParent, "share");
+            shareCandidates.add(new File(spShare, "mysql").getAbsolutePath());
+            shareCandidates.add(new File(spShare, "mariadb").getAbsolutePath());
+            shareCandidates.add(spShare.getAbsolutePath());
         }
         for (String scPath : shareCandidates) {
             File candidate = new File(scPath);
@@ -498,7 +511,7 @@ public class BinaryManager {
                 if (new File(candidate, "fill_help_tables.sql").exists()) {
                     helpTablesSource = candidate;
                     break;
-                } else if (helpTablesSource == null) {
+                } else if (helpTablesSource == null && isMariadbShareDir(candidate)) {
                     helpTablesSource = candidate;
                 }
             }

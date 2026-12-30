@@ -40,6 +40,7 @@ class LogManager:
     _current_log_date: datetime.date | None = None
     _logs_enabled: bool = False
     _zone_info: datetime.tzinfo | None = _INITIAL_LOCAL_TZ
+    _is_local_tz: bool = True
     in_prompt = False
 
     LEVEL_WEIGHTS = {
@@ -54,29 +55,45 @@ class LogManager:
     def apply_time_zone(cls, tz_name: str) -> str:
         tz = (tz_name or "local").strip() or "local"
         if tz.lower() == "local":
+            cls._is_local_tz = True
             if _INITIAL_TZ_ENV is None:
                 os.environ.pop("TZ", None)
-            else:
+            elif os.name != "nt":
                 os.environ["TZ"] = _INITIAL_TZ_ENV
+            if os.name != "nt":
+                tzset_fn = getattr(time, "tzset", None)
+                if callable(tzset_fn):
+                    try:
+                        tzset_fn()
+                    except Exception:
+                        pass
+            cls._zone_info = datetime.datetime.now().astimezone().tzinfo or _INITIAL_LOCAL_TZ
+            return f"{_detect_local_zone_label()} (local)"
+
+        zi = ZoneInfo("UTC") if tz.upper() == "UTC" else ZoneInfo(tz)
+        cls._is_local_tz = False
+        if os.name != "nt":
+            os.environ["TZ"] = tz
             tzset_fn = getattr(time, "tzset", None)
             if callable(tzset_fn):
                 try:
                     tzset_fn()
                 except Exception:
                     pass
-            cls._zone_info = datetime.datetime.now().astimezone().tzinfo or _INITIAL_LOCAL_TZ
-            return f"{_detect_local_zone_label()} (local)"
-
-        zi = ZoneInfo("UTC") if tz.upper() == "UTC" else ZoneInfo(tz)
-        os.environ["TZ"] = tz
-        tzset_fn = getattr(time, "tzset", None)
-        if callable(tzset_fn):
-            try:
-                tzset_fn()
-            except Exception:
-                pass
         cls._zone_info = zi
         return tz
+
+    @classmethod
+    def get_mariadb_timezone_arg(cls) -> str | None:
+        if os.name != "nt" or cls._is_local_tz:
+            return None
+        offset = cls.now().utcoffset()
+        if offset is None:
+            return None
+        total_min = int(offset.total_seconds() // 60)
+        sign = "+" if total_min >= 0 else "-"
+        abs_min = abs(total_min)
+        return f"--default-time-zone={sign}{abs_min // 60:02d}:{abs_min % 60:02d}"
 
     @classmethod
     def set_time_zone(cls, tz_name: str) -> None:
@@ -143,6 +160,10 @@ class LogManager:
         cls.set_log_level(log_level)
         with cls._lock:
             cls._logs_enabled = enable_logs
+            if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
+                sys.stdout = cast(TextIO, _DualStream(sys.__stdout__, is_err=False))
+            if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
+                sys.stderr = cast(TextIO, _DualStream(sys.__stderr__, is_err=True))
             if not enable_logs:
                 return
             cls._enable_file_logging_locked()
@@ -156,7 +177,7 @@ class LogManager:
                 if cls._log_file is None:
                     cls._enable_file_logging_locked()
             else:
-                cls._close_locked()
+                cls._close_file_only_locked()
 
     @classmethod
     def close(cls) -> None:
@@ -185,17 +206,15 @@ class LogManager:
 
             cls._log_file = open(cls.LATEST_LOG, "a", encoding="utf-8", buffering=1)
             secure_path(cls.LATEST_LOG, is_dir=False)
-            sys.stdout = cast(TextIO, _DualStream(sys.__stdout__, is_err=False))
-            sys.stderr = cast(TextIO, _DualStream(sys.__stderr__, is_err=True))
+            if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
+                sys.stdout = cast(TextIO, _DualStream(sys.__stdout__, is_err=False))
+            if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
+                sys.stderr = cast(TextIO, _DualStream(sys.__stderr__, is_err=True))
         except Exception as e:
             print(f"Failed to initialize file logger: {e}", file=sys.__stderr__)
 
     @classmethod
-    def _close_locked(cls) -> None:
-        if isinstance(sys.stdout, _DualStream) and sys.__stdout__ is not None:
-            sys.stdout = sys.__stdout__
-        if isinstance(sys.stderr, _DualStream) and sys.__stderr__ is not None:
-            sys.stderr = sys.__stderr__
+    def _close_file_only_locked(cls) -> None:
         if cls._log_file is not None:
             try:
                 cls._log_file.flush()
@@ -203,6 +222,14 @@ class LogManager:
             except Exception:
                 pass
             cls._log_file = None
+
+    @classmethod
+    def _close_locked(cls) -> None:
+        if isinstance(sys.stdout, _DualStream) and sys.__stdout__ is not None:
+            sys.stdout = sys.__stdout__
+        if isinstance(sys.stderr, _DualStream) and sys.__stderr__ is not None:
+            sys.stderr = sys.__stderr__
+        cls._close_file_only_locked()
 
     @classmethod
     def _ensure_daily_rotation_locked(cls) -> None:
@@ -295,6 +322,13 @@ class _DualStream:
             if LogManager._log_file:
                 LogManager._log_file.flush()
 
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def writable(self) -> bool:
+        return True
+
     def isatty(self) -> bool:
         return getattr(self.console_stream, "isatty", lambda: False)()
 
@@ -304,3 +338,8 @@ class _DualStream:
 
     def fileno(self) -> int:
         return self.console_stream.fileno()
+
+    def __getattr__(self, name: str):
+        if self.console_stream is None:
+            raise AttributeError(name)
+        return getattr(self.console_stream, name)

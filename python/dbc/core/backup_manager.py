@@ -406,6 +406,7 @@ class BackupManager:
         secure_path(self.backups_dir, is_dir=True)
         self._locks_guard = threading.Lock()
         self._backup_locks: Dict[str, threading.Lock] = {}
+        self._pending_uploads: Dict[str, Path] = {}
 
     def _get_lock(self, name: str) -> threading.Lock:
         with self._locks_guard:
@@ -416,10 +417,38 @@ class BackupManager:
     def is_database_running(self, name: str) -> bool:
         return self.db_manager.is_running(name)
 
+    def has_pending_upload(self, name: str) -> bool:
+        with self._locks_guard:
+            p = self._pending_uploads.get(name)
+            if p is None:
+                return False
+            if not p.is_file():
+                self._pending_uploads.pop(name, None)
+                return False
+            return True
+
+    def retry_pending_upload(self, name: str, app_config: AppConfig) -> bool:
+        lock = self._get_lock(name)
+        with lock:
+            with self._locks_guard:
+                zip_archive = self._pending_uploads.get(name)
+            if zip_archive is None or not zip_archive.is_file():
+                with self._locks_guard:
+                    self._pending_uploads.pop(name, None)
+                return False
+            gdrive_ok = self._upload_to_google_drive(zip_archive, app_config)
+            server_ok = self._upload_to_server(zip_archive, app_config)
+            if gdrive_ok and server_ok:
+                with self._locks_guard:
+                    if self._pending_uploads.get(name) == zip_archive:
+                        self._pending_uploads.pop(name, None)
+                return True
+            return False
+
     def get_latest_backup_time(self, db_name: str) -> float | None:
         if not self.backups_dir.is_dir():
             return None
-        pattern = re.compile(rf"^{re.escape(db_name)}_\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}\.zip$")
+        pattern = re.compile(rf"^{re.escape(db_name)}_\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}(?:_\d+)?\.zip$")
         matching = [f for f in self.backups_dir.iterdir() if f.is_file() and pattern.match(f.name)]
         if not matching:
             return None
@@ -460,8 +489,14 @@ class BackupManager:
                 return False
 
             date_str = LogManager.now().strftime("%Y-%m-%d_%H-%M-%S")
-            sql_dump = self.backups_dir / f"{name}_{date_str}.sql"
-            zip_archive = self.backups_dir / f"{name}_{date_str}.zip"
+            base_name = f"{name}_{date_str}"
+            sql_dump = self.backups_dir / f"{base_name}.sql"
+            zip_archive = self.backups_dir / f"{base_name}.zip"
+            counter = 1
+            while sql_dump.exists() or zip_archive.exists():
+                sql_dump = self.backups_dir / f"{base_name}_{counter}.sql"
+                zip_archive = self.backups_dir / f"{base_name}_{counter}.zip"
+                counter += 1
             effective_cfg = self.db_manager.get_active_config(name) or db_config
             target = self.db_manager.resolve_internal_client_target(name, effective_cfg)
 
@@ -493,12 +528,17 @@ class BackupManager:
                         ],
                         env=env,
                         stdout=dump_out,
+                        stderr=subprocess.PIPE,
                         timeout=300,
                         check=False,
                         **run_kwargs,
                     )
                 if res.returncode != 0:
-                    raise RuntimeError(f"mysqldump failed with exit code {res.returncode}")
+                    err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+                    msg = f"mysqldump failed with exit code {res.returncode}"
+                    if err_text:
+                        msg += f": {err_text}"
+                    raise RuntimeError(msg)
             except Exception as e:
                 sql_dump.unlink(missing_ok=True)
                 print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
@@ -526,13 +566,19 @@ class BackupManager:
                 self._rotate_local_backups(name, db_config.max_local_backups)
                 gdrive_ok = self._upload_to_google_drive(zip_archive, app_config)
                 server_ok = self._upload_to_server(zip_archive, app_config)
-                return gdrive_ok and server_ok
+                if gdrive_ok and server_ok:
+                    with self._locks_guard:
+                        self._pending_uploads.pop(name, None)
+                    return True
+                with self._locks_guard:
+                    self._pending_uploads[name] = zip_archive
+                return False
             return False
 
     def _rotate_local_backups(self, db_name: str, max_backups: int) -> None:
         if max_backups <= 0:
             return
-        pattern = re.compile(rf"^{re.escape(db_name)}_\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}\.zip$")
+        pattern = re.compile(rf"^{re.escape(db_name)}_\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}(?:_\d+)?\.zip$")
         matching = sorted(
             (f for f in self.backups_dir.iterdir() if f.is_file() and pattern.match(f.name)),
             key=lambda p: p.stat().st_mtime,
@@ -578,13 +624,19 @@ class BackupManager:
             res = subprocess.run(
                 [gd.rclone_path, "copy", str(zip_archive.resolve()), f"google-drive:{gd.drive_folder}"],
                 env=env,
+                capture_output=True,
+                text=True,
                 timeout=600,
                 check=False,
             )
             if res.returncode == 0:
                 print("Successfully uploaded to Google Drive!")
                 return True
-            print(f"Rclone failed with exit code: {res.returncode}", file=sys.stderr)
+            err_detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+            msg = f"Rclone failed with exit code: {res.returncode}"
+            if err_detail:
+                msg += f": {err_detail}"
+            print(msg, file=sys.stderr)
             return False
         except Exception as e:
             print(f"Failed to upload to Google Drive: {e}", file=sys.stderr)
@@ -610,8 +662,14 @@ class BackupManager:
 
         print(f"Uploading {zip_archive.name} to remote server via SFTP...")
         known_hosts = Path.home() / ".ssh" / "known_hosts"
+        ssh_dir_existed = known_hosts.parent.exists()
+        kh_existed = known_hosts.exists()
         known_hosts.parent.mkdir(parents=True, exist_ok=True)
-        known_hosts.touch(exist_ok=True)
+        if not ssh_dir_existed:
+            secure_path(known_hosts.parent, is_dir=True)
+        if not kh_existed:
+            known_hosts.touch(exist_ok=True)
+            secure_path(known_hosts, is_dir=False)
 
         remote_folder = srv.remote_folder.replace("\\", "/")
         if not remote_folder.endswith("/"):
@@ -628,7 +686,7 @@ class BackupManager:
                     hostname=srv.ip,
                     port=srv.port,
                     username=srv.username,
-                    password=srv.password,
+                    password=srv.password or None,
                     timeout=10,
                     look_for_keys=True,
                     allow_agent=True,
@@ -643,11 +701,12 @@ class BackupManager:
                             if not part:
                                 continue
                             cur += f"{part}/"
+                            mkdir_target = cur.rstrip("/") or "/"
                             try:
-                                sftp.stat(cur)
+                                sftp.stat(mkdir_target)
                             except IOError:
                                 try:
-                                    sftp.mkdir(cur)
+                                    sftp.mkdir(mkdir_target)
                                 except IOError:
                                     pass
                     sftp.put(str(zip_archive.resolve()), remote_file_path)
@@ -671,19 +730,10 @@ class BackupManager:
         # Tier 2: System OpenSSH sftp binary with SSH_ASKPASS (never exposes password in argv)
         sftp_bin = shutil.which("sftp")
         if sftp_bin is not None:
-            askpass_suffix = ".cmd" if os.name == "nt" else ".sh"
-            askpass_path = create_secure_temp_file("dbc_askpass_", askpass_suffix)
+            has_srv_pw = bool(srv.password)
+            askpass_path: Path | None = None
             batch_path = create_secure_temp_file("dbc_sftp_", ".batch")
             try:
-                if os.name == "nt":
-                    askpass_path.write_text(
-                        "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!DBC_SSH_PASS!\r\n",
-                        encoding="utf-8",
-                    )
-                else:
-                    askpass_path.write_text("#!/bin/sh\nprintf '%s\\n' \"$DBC_SSH_PASS\"\n", encoding="utf-8")
-                    os.chmod(askpass_path, 0o700)
-
                 def _sftp_quote(p: str) -> str:
                     clean = p.replace("\r", "").replace("\n", "")
                     return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -699,17 +749,33 @@ class BackupManager:
                 batch_path.write_text("\n".join(batch_lines) + "\n", encoding="utf-8")
 
                 env = os.environ.copy()
-                env["DBC_SSH_PASS"] = srv.password
-                env["SSH_ASKPASS"] = str(askpass_path.resolve())
-                env["SSH_ASKPASS_REQUIRE"] = "force"
-                env.setdefault("DISPLAY", ":0")
+                if has_srv_pw:
+                    askpass_suffix = ".cmd" if os.name == "nt" else ".sh"
+                    askpass_path = create_secure_temp_file("dbc_askpass_", askpass_suffix)
+                    if os.name == "nt":
+                        askpass_path.write_text(
+                            "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!DBC_SSH_PASS!\r\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        askpass_path.write_text("#!/bin/sh\nprintf '%s\\n' \"$DBC_SSH_PASS\"\n", encoding="utf-8")
+                        os.chmod(askpass_path, 0o700)
+                    env["DBC_SSH_PASS"] = srv.password
+                    env["SSH_ASKPASS"] = str(askpass_path.resolve())
+                    env["SSH_ASKPASS_REQUIRE"] = "force"
+                    env.setdefault("DISPLAY", ":0")
+                    batch_mode = "no"
+                else:
+                    env.pop("SSH_ASKPASS", None)
+                    env.pop("SSH_ASKPASS_REQUIRE", None)
+                    batch_mode = "yes"
 
                 cmd = [
                     sftp_bin,
                     "-o", "StrictHostKeyChecking=yes",
                     "-o", f"UserKnownHostsFile={known_hosts.resolve()}",
                     "-o", "ConnectTimeout=10",
-                    "-o", "BatchMode=no",
+                    "-o", f"BatchMode={batch_mode}",
                     "-P", str(srv.port),
                     "-b", str(batch_path.resolve()),
                     f"{srv.username}@{srv.ip}",
@@ -722,6 +788,7 @@ class BackupManager:
                     text=True,
                     timeout=600,
                     check=False,
+                    start_new_session=(os.name != "nt"),
                 )
                 if res.returncode == 0:
                     print(f"Successfully uploaded to remote server: {remote_file_path}")
@@ -736,7 +803,8 @@ class BackupManager:
                 print(f"Failed to upload to remote server via sftp: {e}", file=sys.stderr)
                 return False
             finally:
-                askpass_path.unlink(missing_ok=True)
+                if askpass_path is not None:
+                    askpass_path.unlink(missing_ok=True)
                 batch_path.unlink(missing_ok=True)
 
         # Tier 3: rclone fallback (obscure password via stdin, never argv)
@@ -766,13 +834,19 @@ class BackupManager:
             res = subprocess.run(
                 [rclone_path, "copy", str(zip_archive.resolve()), f"sftpremote:{remote_folder}"],
                 env=env,
+                capture_output=True,
+                text=True,
                 timeout=600,
                 check=False,
             )
             if res.returncode == 0:
                 print(f"Successfully uploaded to remote server: {remote_file_path}")
                 return True
-            print(f"SFTP upload failed (exit code {res.returncode}). Ensure host key is in ~/.ssh/known_hosts.", file=sys.stderr)
+            err_detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+            msg = f"SFTP upload failed (exit code {res.returncode}). Ensure host key is in ~/.ssh/known_hosts."
+            if err_detail:
+                msg += f" Details: {err_detail}"
+            print(msg, file=sys.stderr)
             return False
         except Exception as e:
             print(f"Failed to upload to remote server: {e}", file=sys.stderr)

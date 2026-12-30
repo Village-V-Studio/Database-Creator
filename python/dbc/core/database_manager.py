@@ -168,22 +168,20 @@ class DatabaseManager:
                 )
             else:
                 res = subprocess.run(
-                    ["ps", "-eo", "pid=,comm=,args="],
+                    ["ps", "-eo", "pid=,args="],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 for line in res.stdout.splitlines():
-                    parts = line.strip().split(None, 2)
-                    if len(parts) < 3:
+                    parts = line.strip().split(None, 1)
+                    if len(parts) < 2:
                         continue
-                    pid_str, comm, args = parts[0], parts[1].lower(), parts[2]
+                    pid_str, args = parts[0], parts[1]
                     if not pid_str.isdigit() or int(pid_str) == os.getpid():
                         continue
-                    is_db_bin = any(
-                        comm.endswith(b) or args.split()[0].lower().endswith(b)
-                        for b in ("mariadbd", "mysqld")
-                    )
+                    args_lower = args.lower()
+                    is_db_bin = any(b in args_lower for b in ("mariadbd", "mysqld"))
                     matches_marker = (
                         f"{target_marker}{os.sep}" in args
                         or f"{target_marker} " in args
@@ -285,22 +283,42 @@ class DatabaseManager:
     def _watchdog_loop(self) -> None:
         while not self._stop_event.wait(30.0):
             with self._map_lock:
-                items = list(self.active_configs.items())
-            for name, config in items:
+                items = [
+                    (n, cfg, self.active_processes.get(n))
+                    for n, cfg in self.active_configs.items()
+                ]
+            for name, config, proc in items:
                 if self._stop_event.is_set():
                     return
+                if proc is None:
+                    continue
                 LogManager.debug(f"Watchdog checking database '{name}' on port {config.port}...")
                 if not self._is_database_alive(name, config):
                     with self._get_db_lock(name):
-                        if name not in self.active_configs or self._stop_event.is_set():
+                        if (
+                            name not in self.active_configs
+                            or self._stop_event.is_set()
+                            or self.active_processes.get(name) is not proc
+                        ):
                             continue
-                        print(f"\n[WATCHDOG] WARNING: Database '{name}' on port {config.port} has crashed or hung!", file=sys.stderr)
+                        print(
+                            f"\n[WATCHDOG] WARNING: Database '{name}' on port {config.port} has crashed or hung!",
+                            file=sys.stderr,
+                        )
                         print(f"[WATCHDOG] Attempting to restart database '{name}'...", file=sys.stderr)
                         self.stop_database(name)
                         if self.start_database(name, config):
                             print(f"[WATCHDOG] SUCCESS: Database '{name}' was successfully recovered!")
                         else:
-                            print(f"[WATCHDOG] ERROR: FAILED to recover database '{name}'. It will remain disabled.", file=sys.stderr)
+                            print(
+                                f"[WATCHDOG] ERROR: FAILED to recover database '{name}'. It will remain disabled.",
+                                file=sys.stderr,
+                            )
+
+    def get_running_names(self) -> list[str]:
+        with self._map_lock:
+            names = list(self.active_processes.keys())
+        return [n for n in names if self.is_running(n)]
 
     def is_running(self, name: str) -> bool:
         proc = self.active_processes.get(name)
@@ -334,6 +352,14 @@ class DatabaseManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _is_datadir_initialized(data_dir: Path) -> bool:
+        mysql_sys_dir = data_dir / "mysql"
+        try:
+            return mysql_sys_dir.is_dir() and any(mysql_sys_dir.iterdir())
+        except OSError:
+            return False
+
     def _initialize_datadir_if_needed(self, data_dir: Path) -> None:
         self._recover_misplaced_datadir_if_needed(data_dir)
         resolved_dir = data_dir.resolve()
@@ -349,8 +375,7 @@ class DatabaseManager:
             self._clean_partial_init_dir(data_dir)
             sibling_marker.unlink(missing_ok=True)
 
-        mysql_sys_dir = data_dir / "mysql"
-        if mysql_sys_dir.is_dir() and any(mysql_sys_dir.iterdir()):
+        if self._is_datadir_initialized(data_dir):
             LogManager.debug(f"Data directory '{data_dir}' is already initialized.")
             return
 
@@ -370,7 +395,7 @@ class DatabaseManager:
         secure_path(sibling_marker, is_dir=False)
 
         self._run_db_installer(data_dir)
-        if (data_dir / "mysql").is_dir():
+        if self._is_datadir_initialized(data_dir):
             secure_path(data_dir, is_dir=True)
             sibling_marker.unlink(missing_ok=True)
             legacy_marker.unlink(missing_ok=True)
@@ -380,12 +405,15 @@ class DatabaseManager:
         bin_dir = self.binaries_dir / "bin"
         env = os.environ.copy()
         BinaryManager.configure_library_environment(env, self.binaries_dir)
+        last_error = ""
 
         if BinaryManager.is_windows():
             for exe_name in ("mysql_install_db.exe", "mariadb-install-db.exe"):
                 installer = bin_dir / exe_name
                 if installer.exists():
-                    LogManager.debug(f"Running Windows DB installer: {installer.resolve()} --datadir={data_dir.resolve()}")
+                    LogManager.debug(
+                        f"Running Windows DB installer: {installer.resolve()} --datadir={data_dir.resolve()}"
+                    )
                     res = subprocess.run(
                         [str(installer.resolve()), f"--datadir={data_dir.resolve()}"],
                         cwd=str(self.binaries_dir.resolve()),
@@ -395,10 +423,17 @@ class DatabaseManager:
                         timeout=120,
                         check=False,
                     )
-                    if (data_dir / "mysql").is_dir():
+                    if res.returncode == 0 and self._is_datadir_initialized(data_dir):
                         LogManager.debug("Windows DB initialization completed successfully.")
                         return
-                    raise RuntimeError(f"Failed to initialize MariaDB data directory: {res.stderr or res.stdout}")
+                    last_error = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                    self._clean_partial_init_dir(data_dir)
+                    try:
+                        if data_dir.is_dir():
+                            data_dir.rmdir()
+                    except OSError:
+                        pass
+                    raise RuntimeError(f"Failed to initialize MariaDB data directory: {last_error}")
 
         for rel_candidate in (
             f"./scripts/mariadb-install-db{ext}",
@@ -426,9 +461,12 @@ class DatabaseManager:
                     timeout=120,
                     check=False,
                 )
-                if (data_dir / "mysql").is_dir():
+                if res.returncode == 0 and self._is_datadir_initialized(data_dir):
                     LogManager.debug("POSIX DB initialization completed successfully.")
                     return
+                last_error = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                LogManager.debug(f"DB installer candidate '{rel_candidate}' failed: {last_error}")
+                self._clean_partial_init_dir(data_dir)
 
         mysqld = bin_dir / f"mariadbd{ext}"
         if not mysqld.exists():
@@ -449,8 +487,10 @@ class DatabaseManager:
             timeout=120,
             check=False,
         )
-        if not (data_dir / "mysql").is_dir():
-            raise RuntimeError(f"Database initialization failed: {res.stderr or res.stdout}")
+        if res.returncode != 0 or not self._is_datadir_initialized(data_dir):
+            fallback_err = (res.stderr or res.stdout or last_error or f"exit code {res.returncode}").strip()
+            self._clean_partial_init_dir(data_dir)
+            raise RuntimeError(f"Database initialization failed: {fallback_err}")
 
     def _execute_sql_securely(
         self,
@@ -714,16 +754,24 @@ class DatabaseManager:
                 self.active_processes.pop(name, None)
                 self.active_configs.pop(name, None)
 
-            if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
-                print(f"Invalid database name: '{name}'. Only alphanumeric characters, hyphens, and underscores are allowed.", file=sys.stderr)
+            if not name or len(name) > 64 or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+                print(
+                    f"Invalid database name: '{name}'. "
+                    "Only 1-64 alphanumeric characters, hyphens, and underscores are allowed.",
+                    file=sys.stderr,
+                )
                 return False
             if not (1 <= config.port <= 65535):
                 print(f"Invalid port for database '{name}': {config.port}", file=sys.stderr)
                 return False
 
             safe_user = config.username or "root"
-            if not re.fullmatch(r"[a-zA-Z0-9_]+", safe_user):
-                print(f"Invalid username for database '{name}': must only contain alphanumeric characters and underscores.", file=sys.stderr)
+            if len(safe_user) > 80 or not re.fullmatch(r"[a-zA-Z0-9_]+", safe_user):
+                print(
+                    f"Invalid username for database '{name}': "
+                    "must be 1-80 alphanumeric characters and underscores.",
+                    file=sys.stderr,
+                )
                 return False
 
             port_reserved = False
@@ -825,8 +873,17 @@ class DatabaseManager:
                     if config.require_secure_transport:
                         cmd.append("--require_secure_transport=ON")
 
+                tz_arg = LogManager.get_mariadb_timezone_arg()
+                if tz_arg is not None:
+                    cmd.append(tz_arg)
+
+                socket_file: Path | None = None
                 if not BinaryManager.is_windows():
                     socket_file = resolve_unix_socket_path(config.port, name)
+                    try:
+                        socket_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     cmd.append(f"--socket={socket_file}")
 
                 if clean_bind_ip != "%":
@@ -859,6 +916,15 @@ class DatabaseManager:
 
                 if not started:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    if socket_file is not None:
+                        try:
+                            socket_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     details = self._read_tail_from_offset(err_log_path, log_offset)
                     raise RuntimeError(f"Database process for {name} failed to start on port {config.port}{details}")
 

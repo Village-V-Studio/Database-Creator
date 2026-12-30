@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -77,7 +78,12 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
     geteuid_fn = getattr(os, "geteuid", None)
     raw_uid = geteuid_fn() if callable(geteuid_fn) else 0
     uid = raw_uid if isinstance(raw_uid, int) else 0
-    tmp_run_dir = Path(tempfile.gettempdir()) / f"dbc_{uid}"
+    base_tmp = Path(tempfile.gettempdir())
+    if os.name != "nt":
+        posix_tmp = Path("/tmp")
+        if posix_tmp.is_dir() and not posix_tmp.is_symlink() and len(str(posix_tmp)) < len(str(base_tmp)):
+            base_tmp = posix_tmp
+    tmp_run_dir = base_tmp / f"dbc_{uid}"
     if tmp_run_dir.is_symlink():
         raise PermissionError(f"Refusing symlinked temp socket directory: {tmp_run_dir}")
     if not tmp_run_dir.exists():
@@ -86,7 +92,11 @@ def resolve_unix_socket_path(port: int, db_name: str) -> Path:
         raise PermissionError(f"Temp socket directory is not owned by current user: {tmp_run_dir}")
     if os.name != "nt":
         os.chmod(tmp_run_dir, 0o700)
-    return (tmp_run_dir / file_name).resolve()
+    fallback = (tmp_run_dir / file_name).resolve()
+    if len(str(fallback)) <= 96:
+        return fallback
+    digest = hashlib.sha256(db_name.encode("utf-8")).hexdigest()[:16]
+    return (tmp_run_dir / f"dbc_{port}_{digest}.sock").resolve()
 
 
 def _escape_my_cnf_value(value: str) -> str:

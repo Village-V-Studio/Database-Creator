@@ -315,6 +315,28 @@ public class DbcSecurityAndIntegrationTest {
     }
 
     @Test
+    void testLongDbNameTlsCnSocketPathAndIdentifierValidation(@TempDir Path tempDir) throws Exception {
+        TlsManager tm = new TlsManager(tempDir.resolve("certs"), tempDir.resolve("databases"));
+        DatabaseConfig cfg = new DatabaseConfig();
+        cfg.setIp("127.0.0.1");
+        cfg.setSsl(true);
+        cfg.setTlsVersion("TLSv1.3");
+        cfg.setRequireX509(true);
+
+        String longName = "a".repeat(58);
+        TlsManager.TlsBundle bundle = tm.rotateDatabaseTls(longName, cfg, false, true);
+        assertTrue(Files.isRegularFile(bundle.serverCertPath()));
+        assertTrue(Files.isRegularFile(tm.getDbClientCertPath(longName)));
+
+        assertThrows(IllegalArgumentException.class, () -> TlsManager.validateDbName("b".repeat(65)));
+
+        if (!BinaryManager.isWindows()) {
+            Path sock = SecurityUtils.resolveUnixSocketPath(3306, "c".repeat(64));
+            assertTrue(sock.toString().length() <= 96, "Socket path exceeds 96 bytes: " + sock);
+        }
+    }
+
+    @Test
     void testVersionFileMatchesPomRevision() throws Exception {
         String version = Files.readString(Path.of("..", "VERSION")).trim();
         assertTrue(version.matches("^\\d+\\.\\d+(\\.\\d+)?(-[a-zA-Z0-9.]+)?$"),
@@ -537,6 +559,33 @@ public class DbcSecurityAndIntegrationTest {
                     }
                 } finally {
                     Files.deleteIfExists(tcpCnf);
+                }
+
+                // 8f. Failed remote upload tracks pending upload without wiping local backups
+                AppConfig failUploadCfg = new AppConfig();
+                failUploadCfg.setBackupType("server");
+                failUploadCfg.setPassword("AesBackupPass!2026".toCharArray());
+                // Leave server ip/username empty so upload deterministically fails cleanly offline
+                tlsCfg.setMaxLocalBackups(2);
+                File oldZip = backupsDir.toPath().resolve("mtlsdb_2025-01-01_00-00-00_1.zip").toFile();
+                Files.writeString(oldZip.toPath(), "old");
+                oldZip.setLastModified(1700000000000L);
+                if (backupManager.runBackup("mtlsdb", tlsCfg, failUploadCfg, true)) {
+                    throw new AssertionError("Expected runBackup to return false when remote upload fails");
+                }
+                if (!backupManager.hasPendingUpload("mtlsdb")) {
+                    throw new AssertionError("Expected hasPendingUpload('mtlsdb') to be true after failed upload");
+                }
+                if (backupManager.getLatestBackupTime("mtlsdb") == null) {
+                    throw new AssertionError("Expected getLatestBackupTime('mtlsdb') to detect latest backup");
+                }
+                if (backupManager.retryPendingUpload("mtlsdb", failUploadCfg)) {
+                    throw new AssertionError("Expected retryPendingUpload to fail while server config is incomplete");
+                }
+                failUploadCfg.setBackupType("local");
+                if (!backupManager.retryPendingUpload("mtlsdb", failUploadCfg)
+                        || backupManager.hasPendingUpload("mtlsdb")) {
+                    throw new AssertionError("Expected retryPendingUpload to succeed and clear pending flag");
                 }
 
                 dbManager.stopDatabase("mtlsdb");

@@ -114,10 +114,10 @@ class TlsManager:
 
     @staticmethod
     def validate_db_name(db_name: str) -> None:
-        if not db_name or not _DB_NAME_RE.fullmatch(db_name):
+        if not db_name or len(db_name) > 64 or not _DB_NAME_RE.fullmatch(db_name):
             raise ValueError(
                 f"Invalid database name for TLS: '{db_name}'. "
-                "Only letters, numbers, hyphens, and underscores are allowed."
+                "Only 1-64 letters, numbers, hyphens, and underscores are allowed."
             )
 
     @staticmethod
@@ -948,7 +948,7 @@ class TlsManager:
         tmp_csr = create_secure_temp_file("dbc_leaf_", ".csr")
         tmp_srl = create_secure_temp_file("dbc_srl_", ".srl")
         try:
-            safe_cn = re.sub(r"[^a-zA-Z0-9._-]", "_", common_name)
+            safe_cn = re.sub(r"[^a-zA-Z0-9._-]", "_", common_name)[:64]
             tmp_req_cnf.write_text(
                 "[req]\n"
                 "distinguished_name = dn\n"

@@ -15,8 +15,10 @@ import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 
@@ -133,7 +135,16 @@ public final class SecurityUtils {
         }
 
         String safeUser = System.getProperty("user.name", "u").replaceAll("[^a-zA-Z0-9_-]", "_");
-        Path tmpRunDir = Paths.get(System.getProperty("java.io.tmpdir", "/tmp"), "dbc_" + safeUser);
+        String defaultTmp = System.getProperty("java.io.tmpdir", "/tmp");
+        Path baseTmp = Paths.get(defaultTmp);
+        if (!BinaryManager.isWindows()) {
+            Path posixTmp = Paths.get("/tmp");
+            if (Files.isDirectory(posixTmp) && !Files.isSymbolicLink(posixTmp)
+                    && posixTmp.toString().length() < baseTmp.toString().length()) {
+                baseTmp = posixTmp;
+            }
+        }
+        Path tmpRunDir = baseTmp.resolve("dbc_" + safeUser);
         if (Files.isSymbolicLink(tmpRunDir)) {
             throw new SecurityException("Refusing to use symlinked temp socket directory: " + tmpRunDir);
         }
@@ -147,7 +158,18 @@ public final class SecurityUtils {
             }
         }
         secureDirectory(tmpRunDir);
-        return tmpRunDir.resolve(fileName).toAbsolutePath();
+        Path fallback = tmpRunDir.resolve(fileName).toAbsolutePath();
+        if (fallback.toString().length() <= 96) {
+            return fallback;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String digest = HexFormat.of().formatHex(md.digest(dbName.getBytes(StandardCharsets.UTF_8)))
+                    .substring(0, 16);
+            return tmpRunDir.resolve("dbc_" + port + "_" + digest + ".sock").toAbsolutePath();
+        } catch (Exception e) {
+            throw new IOException("Failed to hash database name for socket path", e);
+        }
     }
 
     public static void writeMyCnf(Path cnfPath, char[] password) throws IOException {

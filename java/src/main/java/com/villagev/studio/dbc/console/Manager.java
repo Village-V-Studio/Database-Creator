@@ -3,16 +3,16 @@ package com.villagev.studio.dbc.console;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -236,67 +236,102 @@ public class Manager {
                 if (targets != null) {
                     List<String> names = resolveDbNames(targets, config);
                     if (!names.isEmpty()) {
-                        try {
-                            manualBackupExecutor.submit(() -> {
-                                for (String name : names) {
-                                    backupManager.runBackup(name, config.getDatabases().get(name), config, true);
-                                }
-                            });
-                            System.out.println("Backup process started in background...");
-                        } catch (RejectedExecutionException e) {
-                            System.out.println("Backup queue is full. Please wait for current backups to finish.");
+                        Map<String, DatabaseConfig> snapshot = new LinkedHashMap<>();
+                        for (String name : names) {
+                            DatabaseConfig dc = config.getDatabases().get(name);
+                            if (dc != null) {
+                                snapshot.put(name, dc);
+                            }
+                        }
+                        if (!snapshot.isEmpty()) {
+                            try {
+                                manualBackupExecutor.submit(() -> {
+                                    for (Map.Entry<String, DatabaseConfig> e : snapshot.entrySet()) {
+                                        backupManager.runBackup(e.getKey(), e.getValue(), config, true);
+                                    }
+                                });
+                                System.out.println("Backup process started in background...");
+                            } catch (RejectedExecutionException e) {
+                                System.out.println("Backup queue is full. Please wait for current backups to finish.");
+                            }
                         }
                     }
                 }
                 break;
             case "reload":
                 System.out.println("Reloading configuration...");
-                if (!configManager.loadConfig()) {
-                    break;
-                }
-                AppConfig newConfig = configManager.getConfig();
-                try {
-                    ZoneId zoneId = LogManager.resolveZoneId(newConfig.getTimeZone());
-                    TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
-                } catch (Exception e) {
-                    System.out.println("[WARNING] Invalid time-zone in config.toml: '" + newConfig.getTimeZone()
-                            + "' — keeping previous timezone.");
-                }
-                LogManager.updateConfig(newConfig.isLogs(), newConfig.getLogLevel());
-                LogManager.debug("Log level updated to: " + newConfig.getLogLevel().toUpperCase());
+                Map<String, DatabaseConfig> oldDbs = new LinkedHashMap<>(config.getDatabases());
                 if (targets != null) {
-                    for (String name : resolveDbNames(targets, config, newConfig)) {
-                        if (!config.getDatabases().containsKey(name)) {
-                            System.out.println("Starting new database: " + name + "...");
-                            dbManager.startDatabase(name, newConfig.getDatabases().get(name));
-                        } else if (!newConfig.getDatabases().containsKey(name)) {
+                    com.villagev.studio.dbc.config.Manager.TargetedReloadResult reloadRes =
+                            configManager.reloadForTargets(targets);
+                    if (reloadRes == null) {
+                        break;
+                    }
+                    AppConfig newConfig = reloadRes.config();
+                    try {
+                        LogManager.applyTimeZone(newConfig.getTimeZone());
+                    } catch (Exception e) {
+                        System.out.println("[WARNING] Invalid time-zone in config.toml: '" + newConfig.getTimeZone()
+                                + "' — keeping previous timezone.");
+                    }
+                    LogManager.updateConfig(newConfig.isLogs(), newConfig.getLogLevel());
+                    LogManager.debug("Log level updated to: " + newConfig.getLogLevel().toUpperCase(Locale.ROOT));
+                    for (String name : reloadRes.resolvedNames()) {
+                        boolean wasRunning = dbManager.isRunning(name);
+                        if (!newConfig.getDatabases().containsKey(name)) {
                             System.out.println("Database " + name + " was removed from config. Stopping it.");
-                            if (dbManager.isRunning(name)) {
+                            if (wasRunning) {
                                 dbManager.stopDatabase(name);
                             }
                         } else {
-                            DatabaseConfig baseline = dbManager.isRunning(name)
-                                    ? dbManager.getActiveConfig(name)
-                                    : null;
-                            if (baseline == null) {
-                                baseline = config.getDatabases().get(name);
-                            }
-                            boolean tlsFilesChanged = dbManager.isRunning(name)
-                                    && dbManager.hasActiveTlsFilesChanged(name);
-                            if (isDbConfigChanged(baseline, newConfig.getDatabases().get(name)) || tlsFilesChanged) {
-                                System.out.println("Reloading database: " + name
-                                        + (tlsFilesChanged ? " (TLS certificates changed)..." : " (config changed)..."));
-                                if (dbManager.isRunning(name)) {
-                                    dbManager.stopDatabase(name);
+                            DatabaseConfig newDbConfig = newConfig.getDatabases().get(name);
+                            if (wasRunning) {
+                                DatabaseConfig baseline = dbManager.getActiveConfig(name);
+                                if (baseline == null) {
+                                    baseline = oldDbs.get(name);
                                 }
-                                dbManager.startDatabase(name, newConfig.getDatabases().get(name));
+                                boolean tlsFilesChanged = dbManager.hasActiveTlsFilesChanged(name);
+                                if (baseline == null || isDbConfigChanged(baseline, newDbConfig) || tlsFilesChanged) {
+                                    System.out.println("Reloading database: " + name
+                                            + (tlsFilesChanged ? " (TLS certificates changed)..." : " (config changed)..."));
+                                    dbManager.stopDatabase(name);
+                                    dbManager.startDatabase(name, newDbConfig);
+                                } else {
+                                    System.out.println("Database " + name + " config unchanged. Skipping.");
+                                }
                             } else {
-                                System.out.println("Database " + name + " config unchanged. Skipping.");
+                                DatabaseConfig oldDbConfig = oldDbs.get(name);
+                                boolean shouldAutoStart = newDbConfig.isAutoStart()
+                                        && (oldDbConfig == null || !oldDbConfig.isAutoStart());
+                                if (shouldAutoStart) {
+                                    if (oldDbConfig == null) {
+                                        System.out.println("Starting new database: " + name + "...");
+                                    } else {
+                                        System.out.println("Starting database: " + name + " (auto-start enabled)...");
+                                    }
+                                    dbManager.startDatabase(name, newDbConfig);
+                                } else {
+                                    System.out.println("Configuration reloaded for stopped database '" + name + "'.");
+                                }
                             }
                         }
                     }
                 } else {
-                    for (String oldName : config.getDatabases().keySet()) {
+                    if (!configManager.loadConfig()) {
+                        break;
+                    }
+                    AppConfig newConfig = configManager.getConfig();
+                    try {
+                        LogManager.applyTimeZone(newConfig.getTimeZone());
+                    } catch (Exception e) {
+                        System.out.println("[WARNING] Invalid time-zone in config.toml: '" + newConfig.getTimeZone()
+                                + "' — keeping previous timezone.");
+                    }
+                    LogManager.updateConfig(newConfig.isLogs(), newConfig.getLogLevel());
+                    LogManager.debug("Log level updated to: " + newConfig.getLogLevel().toUpperCase(Locale.ROOT));
+                    Set<String> removalCandidates = new LinkedHashSet<>(oldDbs.keySet());
+                    removalCandidates.addAll(dbManager.getRunningNames());
+                    for (String oldName : removalCandidates) {
                         if (!newConfig.getDatabases().containsKey(oldName)) {
                             System.out.println("Database " + oldName + " was removed from config. Stopping it.");
                             if (dbManager.isRunning(oldName)) {
@@ -307,26 +342,27 @@ public class Manager {
                     for (Map.Entry<String, DatabaseConfig> entry : newConfig.getDatabases().entrySet()) {
                         String name = entry.getKey();
                         DatabaseConfig newDbConfig = entry.getValue();
-                        boolean isRunning = dbManager.isRunning(name);
-                        if (newDbConfig.isAutoStart() || isRunning) {
-                            DatabaseConfig baseline = isRunning ? dbManager.getActiveConfig(name) : null;
+                        boolean wasRunning = dbManager.isRunning(name);
+                        if (wasRunning) {
+                            DatabaseConfig baseline = dbManager.getActiveConfig(name);
                             if (baseline == null) {
-                                baseline = config.getDatabases().get(name);
+                                baseline = oldDbs.get(name);
                             }
-                            boolean tlsFilesChanged = isRunning && dbManager.hasActiveTlsFilesChanged(name);
-                            if (!config.getDatabases().containsKey(name)) {
-                                System.out.println("Starting new database: " + name + "...");
-                                dbManager.startDatabase(name, newDbConfig);
-                            } else if (isDbConfigChanged(baseline, newDbConfig) || tlsFilesChanged) {
+                            boolean tlsFilesChanged = dbManager.hasActiveTlsFilesChanged(name);
+                            if (baseline == null || isDbConfigChanged(baseline, newDbConfig) || tlsFilesChanged) {
                                 System.out.println("Reloading database: " + name
                                         + (tlsFilesChanged ? " (TLS certificates changed)..." : " (config changed)..."));
-                                if (isRunning) {
-                                    dbManager.stopDatabase(name);
-                                }
+                                dbManager.stopDatabase(name);
                                 dbManager.startDatabase(name, newDbConfig);
-                            } else if (!isRunning && newDbConfig.isAutoStart()
-                                    && !config.getDatabases().get(name).isAutoStart()) {
-                                System.out.println("Starting database: " + name + " (auto-start enabled)...");
+                            }
+                        } else {
+                            DatabaseConfig oldDbConfig = oldDbs.get(name);
+                            if (newDbConfig.isAutoStart() && (oldDbConfig == null || !oldDbConfig.isAutoStart())) {
+                                if (oldDbConfig == null) {
+                                    System.out.println("Starting new database: " + name + "...");
+                                } else {
+                                    System.out.println("Starting database: " + name + " (auto-start enabled)...");
+                                }
                                 dbManager.startDatabase(name, newDbConfig);
                             }
                         }
@@ -467,10 +503,10 @@ public class Manager {
             while (true) {
                 String rawUser = promptIO.readLine("Username [root]: ").trim();
                 username = rawUser.isEmpty() ? "root" : rawUser;
-                if (username.matches("^[a-zA-Z0-9_]+$")) {
+                if (username.length() <= 80 && username.matches("^[a-zA-Z0-9_]+$")) {
                     break;
                 }
-                System.out.println("Username must only contain alphanumeric characters and underscores.");
+                System.out.println("Username must be 1-80 alphanumeric characters or underscores.");
             }
 
             char[] password;
@@ -758,7 +794,7 @@ public class Manager {
                 positional.add(tok);
             }
         }
-        if (positional.isEmpty() || positional.size() > 2) {
+        if (positional.isEmpty()) {
             System.out.println("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]");
             return;
         }
@@ -774,31 +810,52 @@ public class Manager {
                 targetArg = positional.get(0);
                 subcmd = "status";
             }
+        } else if (subcommands.contains(positional.get(positional.size() - 1).toLowerCase(Locale.ROOT))) {
+            subcmd = positional.get(positional.size() - 1).toLowerCase(Locale.ROOT);
+            targetArg = String.join(",", positional.subList(0, positional.size() - 1));
+        } else if (subcommands.contains(positional.get(0).toLowerCase(Locale.ROOT))) {
+            subcmd = positional.get(0).toLowerCase(Locale.ROOT);
+            targetArg = String.join(",", positional.subList(1, positional.size()));
+        } else if (positional.size() == 2 && !positional.get(0).contains(",") && !positional.get(1).contains(",")) {
+            System.out.println("Unknown TLS subcommand '" + positional.get(1) + "'. Expected: status, init, or rotate.");
+            return;
+        } else if (String.join("", positional).contains(",")) {
+            targetArg = String.join(",", positional);
+            subcmd = "status";
         } else {
-            String p0 = positional.get(0);
-            String p1 = positional.get(1);
-            if (subcommands.contains(p1.toLowerCase(Locale.ROOT))) {
-                targetArg = p0;
-                subcmd = p1.toLowerCase(Locale.ROOT);
-            } else if (subcommands.contains(p0.toLowerCase(Locale.ROOT))) {
-                subcmd = p0.toLowerCase(Locale.ROOT);
-                targetArg = p1;
-            } else {
-                System.out.println("Unknown TLS subcommand '" + p1 + "'. Expected: status, init, or rotate.");
-                return;
-            }
+            System.out.println("Usage: tls <name|all> <status|init|rotate> [--client] [--per-db-client]");
+            return;
         }
 
         AppConfig config = configManager.getConfig();
+        AppConfig diskConfig = null;
+        if (subcmd.equals("init")) {
+            try {
+                diskConfig = configManager.peekDiskConfig();
+            } catch (Exception e) {
+                System.err.println("[ERROR] config.toml currently has syntax errors or cannot be read: "
+                        + e.getMessage());
+                System.err.println("Please fix or finish saving config.toml before initializing TLS.");
+                return;
+            }
+        } else {
+            try {
+                diskConfig = configManager.peekDiskConfig();
+            } catch (Exception ignored) {
+                diskConfig = null;
+            }
+        }
+
         List<String> targetNames;
         if (targetArg.equalsIgnoreCase("all")) {
-            targetNames = new ArrayList<>(config.getDatabases().keySet());
+            Map<String, DatabaseConfig> sourceDbs = diskConfig != null ? diskConfig.getDatabases() : config.getDatabases();
+            targetNames = new ArrayList<>(sourceDbs.keySet());
             if (targetNames.isEmpty()) {
                 System.out.println("No databases configured in config.toml.");
                 return;
             }
         } else {
-            targetNames = resolveDbNames(targetArg, config);
+            targetNames = resolveDbNames(targetArg, config, diskConfig);
             if (targetNames.isEmpty()) {
                 return;
             }
@@ -808,7 +865,9 @@ public class Manager {
         switch (subcmd) {
             case "status" -> {
                 for (String name : targetNames) {
-                    DatabaseConfig dbCfg = config.getDatabases().get(name);
+                    DatabaseConfig dbCfg = (diskConfig != null && diskConfig.getDatabases().containsKey(name))
+                            ? diskConfig.getDatabases().get(name)
+                            : config.getDatabases().get(name);
                     TlsManager.TlsStatus st = tlsManager.describeDatabaseTlsStatus(name, dbCfg);
                     System.out.println("\n[TLS] Database: " + st.dbName());
                     System.out.println("  Enabled:       " + (st.enabled() ? "YES" : "NO"));
@@ -835,16 +894,11 @@ public class Manager {
                 System.out.println();
             }
             case "init" -> {
-                try {
-                    configManager.peekDiskConfig();
-                } catch (Exception e) {
-                    System.err.println("[ERROR] config.toml currently has syntax errors or cannot be read: "
-                            + e.getMessage());
-                    System.err.println("Please fix or finish saving config.toml before initializing TLS.");
-                    return;
-                }
                 for (String name : targetNames) {
-                    DatabaseConfig updated = config.getDatabases().get(name).copy();
+                    DatabaseConfig baseCfg = (diskConfig != null && diskConfig.getDatabases().containsKey(name))
+                            ? diskConfig.getDatabases().get(name)
+                            : config.getDatabases().get(name);
+                    DatabaseConfig updated = baseCfg.copy();
                     updated.setSsl(true);
                     try {
                         TlsManager.TlsBundle bundle = tlsManager.ensureDatabaseTls(name, updated);
@@ -867,7 +921,9 @@ public class Manager {
             case "rotate" -> {
                 int managedRotated = 0;
                 for (String name : targetNames) {
-                    DatabaseConfig dbCfg = config.getDatabases().get(name);
+                    DatabaseConfig dbCfg = (diskConfig != null && diskConfig.getDatabases().containsKey(name))
+                            ? diskConfig.getDatabases().get(name)
+                            : config.getDatabases().get(name);
                     try {
                         TlsManager.TlsBundle bundle = tlsManager.rotateDatabaseTls(
                                 name, dbCfg, false, perDbClient);
@@ -875,8 +931,10 @@ public class Manager {
                         if (!bundle.customCerts()) {
                             printClientCertPaths(bundle);
                         }
-                        System.out.println("  -> Run 'reload " + name
-                                + "' to apply rotated certificates to the running database.");
+                        if (dbManager.isRunning(name)) {
+                            System.out.println("  -> Run 'reload " + name
+                                    + "' to apply rotated certificates to the running database.");
+                        }
                     } catch (Exception e) {
                         System.err.println("[ERROR] Failed to rotate TLS certificates for '" + name + "': "
                                 + e.getMessage());
@@ -934,8 +992,8 @@ public class Manager {
     }
 
     private static boolean validateNewDbName(String name, AppConfig config, AppConfig diskConfig) {
-        if (name.isEmpty() || !name.matches("^[a-zA-Z0-9_-]+$")) {
-            System.out.println("Invalid database name. Only letters, numbers, hyphens, and underscores are allowed.");
+        if (name.isEmpty() || name.length() > 64 || !name.matches("^[a-zA-Z0-9_-]+$")) {
+            System.out.println("Invalid database name. Use 1-64 letters, numbers, hyphens, or underscores.");
             return false;
         }
         if (config.getDatabases().containsKey(name)

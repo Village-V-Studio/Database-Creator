@@ -752,6 +752,278 @@ class TestDBC(unittest.TestCase):
         assert match is not None
         self.assertEqual(version, match.group(1).strip())
 
+    def test_scheduled_backup_upload_failure_preserves_local_backups_and_retries_upload(self):
+        import datetime
+        import subprocess
+        import time
+        from dbc.core.scheduler import Scheduler
+
+        def _fake_dump_run(cmd, *, stdout=None, **kwargs):
+            if stdout is not None:
+                stdout.write(b"SELECT 1;\n")
+                stdout.flush()
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            try:
+                os.chdir(tp)
+                app_cfg = AppConfig(backup_type="server")
+                db_cfg = DatabaseConfig(auto_backup=True, backup_interval=1, max_local_backups=3)
+                app_cfg.databases["appdb"] = db_cfg
+
+                cm = ConfigManager()
+                cm.current_config = app_cfg
+
+                fake_bin = tp / "bins" / "bin"
+                fake_bin.mkdir(parents=True)
+                dump_exe = fake_bin / ("mariadb-dump.exe" if os.name == "nt" else "mariadb-dump")
+                dump_exe.write_text("stub", encoding="utf-8")
+
+                class _FakeDb:
+                    def is_running(self, _name: str) -> bool:
+                        return True
+
+                    def get_binaries_dir(self) -> Path:
+                        return tp / "bins"
+
+                    def get_active_config(self, _name: str):
+                        return db_cfg
+
+                    def resolve_internal_client_target(self, _name: str, _cfg: DatabaseConfig):
+                        from dbc.core.database_manager import ClientTarget
+
+                        return ClientTarget(["--protocol=tcp"], None, False)
+
+                fake_db: Any = _FakeDb()
+                bm = BackupManager(fake_db)
+
+                old1 = bm.backups_dir / "appdb_2025-01-01_00-00-00.zip"
+                old2 = bm.backups_dir / "appdb_2025-01-02_00-00-00.zip"
+                old1.write_bytes(b"old1")
+                old2.write_bytes(b"old2")
+                os.utime(old1, (1700000000, 1700000000))
+                os.utime(old2, (1700086400, 1700086400))
+
+                # Test same-second _1.zip disambiguation and keeping old1/old2
+                fixed_dt = datetime.datetime(2026, 12, 29, 20, 30, 0, tzinfo=datetime.timezone.utc)
+                with (
+                    patch.object(LogManager, "now", return_value=fixed_dt),
+                    patch("dbc.core.backup_manager.subprocess.run", side_effect=_fake_dump_run),
+                    patch.object(bm, "_upload_to_server", return_value=False) as mock_upload,
+                ):
+                    self.assertFalse(bm.run_backup("appdb", db_cfg, app_cfg, False))
+                    self.assertTrue(bm.has_pending_upload("appdb"))
+                    self.assertTrue(old1.is_file())
+                    self.assertTrue(old2.is_file())
+                    self.assertEqual(3, len(list(bm.backups_dir.glob("appdb_*.zip"))))
+                    self.assertEqual(1, mock_upload.call_count)
+
+                    # Second backup in the exact same second must create _1.zip without overwriting first zip
+                    self.assertFalse(bm.run_backup("appdb", db_cfg, app_cfg, True))
+                    zips_now = sorted(p.name for p in bm.backups_dir.glob("appdb_*.zip"))
+                    self.assertEqual(3, len(zips_now))
+                    self.assertIn("appdb_2026-12-29_20-30-00.zip", zips_now)
+                    self.assertIn("appdb_2026-12-29_20-30-00_1.zip", zips_now)
+                    self.assertIsNotNone(bm.get_latest_backup_time("appdb"))
+
+                # Rebuild 3 known backups (old1, old2, pending) and test Scheduler upload retry
+                for p in list(bm.backups_dir.glob("appdb_*.zip")):
+                    p.unlink()
+                old1.write_bytes(b"old1")
+                old2.write_bytes(b"old2")
+                os.utime(old1, (1700000000, 1700000000))
+                os.utime(old2, (1700086400, 1700086400))
+                with (
+                    patch("dbc.core.backup_manager.subprocess.run", side_effect=_fake_dump_run),
+                    patch.object(bm, "_upload_to_server", return_value=False),
+                ):
+                    self.assertFalse(bm.run_backup("appdb", db_cfg, app_cfg, False))
+                self.assertTrue(bm.has_pending_upload("appdb"))
+
+                sched = Scheduler(cm, bm)
+                sched._last_backup_times["appdb"] = time.time() - 60.0
+                sched._last_attempt_times["appdb"] = time.time() - 1000.0
+                with patch.object(bm, "_upload_to_server", return_value=True) as mock_retry:
+                    sched._check_backups()
+                    sched.stop()
+                self.assertEqual(1, mock_retry.call_count)
+                self.assertFalse(bm.has_pending_upload("appdb"))
+                self.assertTrue(old1.is_file())
+                self.assertTrue(old2.is_file())
+                self.assertEqual(3, len(list(bm.backups_dir.glob("appdb_*.zip"))))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_reload_lifecycle_and_tls_init_preserves_disk_edits(self):
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            try:
+                os.chdir(tp)
+                cfg_file = tp / "config.toml"
+                cfg_file.write_text(
+                    'time-zone = "local"\n'
+                    'log-level = "warn"\n'
+                    'logs = false\n'
+                    'backup-type = "local"\n'
+                    'password = ""\n\n'
+                    '[database.db1]\n'
+                    'ip = "127.0.0.1"\n'
+                    'port = 3311\n'
+                    'username = "u1"\n'
+                    'password = "p1"\n'
+                    'auto-start = false\n\n'
+                    '[database.db2]\n'
+                    'ip = "127.0.0.1"\n'
+                    'port = 3312\n'
+                    'username = "u2"\n'
+                    'password = "p2"\n'
+                    'auto-start = true\n',
+                    encoding="utf-8",
+                )
+                cm = ConfigManager()
+                self.assertTrue(cm.load_config())
+
+                class _FakeDb:
+                    def __init__(self):
+                        self.running: dict[str, DatabaseConfig] = {"db2": cm.get_config().databases["db2"].copy()}
+                        self.started: list[str] = []
+                        self.stopped: list[str] = []
+                        self.tls_manager = TlsManager(tp / "certs", tp / "databases")
+
+                    def is_running(self, name: str) -> bool:
+                        return name in self.running
+
+                    def get_running_names(self) -> list[str]:
+                        return list(self.running.keys())
+
+                    def get_active_config(self, name: str):
+                        c = self.running.get(name)
+                        return c.copy() if c is not None else None
+
+                    def has_active_tls_files_changed(self, _name: str) -> bool:
+                        return False
+
+                    def start_database(self, name: str, cfg: DatabaseConfig) -> bool:
+                        self.running[name] = cfg.copy()
+                        self.started.append(name)
+                        return True
+
+                    def stop_database(self, name: str) -> None:
+                        self.running.pop(name, None)
+                        self.stopped.append(name)
+
+                fake_db: Any = _FakeDb()
+                no_backup: Any = None
+                console = ConsoleManager(cm, fake_db, no_backup)
+                try:
+                    # 1. Edit db1 on disk (not reloaded yet), remove db2, add db3 with auto-start = true
+                    cfg_file.write_text(
+                        'time-zone = "local"\n'
+                        'log-level = "warn"\n'
+                        'logs = false\n'
+                        'backup-type = "local"\n'
+                        'password = ""\n\n'
+                        '[database.db1]\n'
+                        'ip = "127.0.0.1"\n'
+                        'port = 3311\n'
+                        'username = "u1"\n'
+                        'password = "disk_pw"\n'
+                        'auto-start = false\n'
+                        'require-x509 = true\n'
+                        'ssl-san = "DNS:db1.example.com"\n\n'
+                        '[database.db3]\n'
+                        'ip = "127.0.0.1"\n'
+                        'port = 3313\n'
+                        'username = "u3"\n'
+                        'password = "p3"\n'
+                        'auto-start = true\n',
+                        encoding="utf-8",
+                    )
+
+                    # tls db1 init must preserve unreloaded disk edits (password, require-x509, ssl-san)
+                    console._process_command("tls db1 init")
+                    saved_disk = cm.peek_disk_config()
+                    assert saved_disk is not None
+                    self.assertTrue(saved_disk.databases["db1"].ssl)
+                    self.assertEqual("disk_pw", saved_disk.databases["db1"].password)
+                    self.assertTrue(saved_disk.databases["db1"].require_x509)
+                    self.assertEqual("DNS:db1.example.com", saved_disk.databases["db1"].ssl_san)
+
+                    # tls with comma+space targets works
+                    console._process_command("tls db1, db3 status")
+
+                    # targeted reload db1 updates stopped db1 without starting it, and does NOT orphan db2 or lose db3
+                    console._process_command("reload db1")
+                    self.assertNotIn("db1", fake_db.started)
+                    self.assertIn("db2", fake_db.running)
+                    self.assertIn("db2", cm.get_config().databases)
+                    self.assertNotIn("db3", cm.get_config().databases)
+
+                    # subsequent global reload stops removed db2 and starts newly added auto-start db3
+                    console._process_command("reload")
+                    self.assertNotIn("db2", fake_db.running)
+                    self.assertIn("db2", fake_db.stopped)
+                    self.assertIn("db3", fake_db.running)
+                    self.assertIn("db3", fake_db.started)
+
+                    # manually stopped db3 (which already has auto-start = true) must NOT restart on config edit + reload
+                    fake_db.stop_database("db3")
+                    fake_db.started.clear()
+                    text = cfg_file.read_text(encoding="utf-8").replace('password = "p3"', 'password = "p3_new"')
+                    cfg_file.write_text(text, encoding="utf-8")
+                    console._process_command("reload")
+                    self.assertNotIn("db3", fake_db.running)
+                    self.assertNotIn("db3", fake_db.started)
+                finally:
+                    console.manual_backup_executor.shutdown(wait=False, cancel_futures=True)
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_long_db_name_64_chars_tls_cn_and_socket_path(self):
+        from dbc.core.security import resolve_unix_socket_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            tm = TlsManager(tp / "certs", tp / "databases")
+            cfg = DatabaseConfig(ip="127.0.0.1", ssl=True, tls_version="TLSv1.3", require_x509=True)
+            long_name = "a" * 58
+            bundle = tm.rotate_database_tls(long_name, cfg, rotate_shared_client=False, per_db_client=True)
+            self.assertTrue(bundle.server_cert_path.is_file())
+            self.assertTrue(tm.get_db_client_cert_path(long_name).is_file())
+
+            with self.assertRaises(ValueError):
+                TlsManager.validate_db_name("b" * 65)
+
+            if os.name != "nt":
+                sock_path = resolve_unix_socket_path(3306, "c" * 64)
+                self.assertLessEqual(len(str(sock_path)), 96)
+
+    def test_binary_manager_never_selects_generic_usr_share_and_dualstream_compat(self):
+        import io
+        from dbc.core.log_manager import _DualStream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            generic = tp / "share"
+            generic.mkdir()
+            (generic / "random.txt").write_text("not mariadb", encoding="utf-8")
+            self.assertFalse(BinaryManager._is_mariadb_share_dir(generic))
+
+            mariadb_share = tp / "mysql_share"
+            mariadb_share.mkdir()
+            (mariadb_share / "mysql_system_tables.sql").write_text("-- sql", encoding="utf-8")
+            self.assertTrue(BinaryManager._is_mariadb_share_dir(mariadb_share))
+
+            sink = io.StringIO()
+            ds = _DualStream(sink, is_err=False)
+            self.assertTrue(ds.writable())
+            ds.writelines(["line1\n", "line2\n"])
+            self.assertEqual("line1\nline2\n", sink.getvalue())
+            self.assertEqual(sink.errors, ds.errors)
+
 
 if __name__ == "__main__":
     unittest.main()

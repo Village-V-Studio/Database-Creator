@@ -40,7 +40,7 @@ class TrashManager:
         old_config: DatabaseConfig | None,
         permanent: bool,
     ) -> DeleteResult:
-        if not db_name or not re.match(r"^[a-zA-Z0-9_-]+$", db_name):
+        if not db_name or len(db_name) > 64 or not re.match(r"^[a-zA-Z0-9_-]+$", db_name):
             raise ValueError(f"Invalid database name: {db_name!r}")
 
         data_dir = (self.databases_dir / db_name).resolve()

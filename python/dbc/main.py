@@ -1,4 +1,5 @@
 import atexit
+import importlib.metadata
 import importlib.util
 import os
 import pkgutil
@@ -37,6 +38,12 @@ def get_version() -> str:
                     return v
             except Exception:
                 pass
+    try:
+        v = importlib.metadata.version("dbc-database-creator").strip()
+        if v:
+            return v
+    except Exception:
+        pass
     return "UNKNOWN"
 
 

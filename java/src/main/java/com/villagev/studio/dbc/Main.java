@@ -9,7 +9,6 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.DateTimeException;
-import java.time.ZoneId;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TimeZone;
@@ -50,8 +49,7 @@ public class Main {
         com.villagev.studio.dbc.config.AppConfig config = configManager.getConfig();
 
         try {
-            ZoneId zoneId = LogManager.resolveZoneId(config.getTimeZone());
-            TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
+            LogManager.applyTimeZone(config.getTimeZone());
         } catch (DateTimeException e) {
             System.err.println("[CRITICAL] Invalid time-zone in config.toml: '" + config.getTimeZone() + "'");
             System.err.println("Please specify 'local', 'UTC', or a valid IANA time zone (e.g. 'Europe/Kyiv').");
@@ -160,18 +158,6 @@ public class Main {
     }
 
     public static String getVersion() {
-        for (String path : new String[] { "VERSION", "../VERSION", "../../VERSION" }) {
-            File vf = new File(path);
-            if (vf.isFile()) {
-                try {
-                    String v = Files.readString(vf.toPath(), StandardCharsets.UTF_8).trim();
-                    if (!v.isEmpty()) {
-                        return v;
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        }
         try (InputStream is = Main.class.getResourceAsStream("/VERSION")) {
             if (is != null) {
                 String v = new String(is.readAllBytes(), StandardCharsets.UTF_8).trim();
@@ -195,6 +181,18 @@ public class Main {
         String pkgVer = Main.class.getPackage() != null ? Main.class.getPackage().getImplementationVersion() : null;
         if (pkgVer != null && !pkgVer.isBlank()) {
             return pkgVer;
+        }
+        for (String path : new String[] { "VERSION", "../VERSION", "../../VERSION" }) {
+            File vf = new File(path);
+            if (vf.isFile()) {
+                try {
+                    String v = Files.readString(vf.toPath(), StandardCharsets.UTF_8).trim();
+                    if (!v.isEmpty()) {
+                        return v;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         }
         return "UNKNOWN";
     }

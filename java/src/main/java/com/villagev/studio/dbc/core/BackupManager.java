@@ -1,6 +1,9 @@
 package com.villagev.studio.dbc.core;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,6 +33,7 @@ public class BackupManager {
     private final DatabaseManager dbManager;
     private final File backupsDir = new File("backups");
     private final ConcurrentHashMap<String, Object> backupLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, File> pendingUploads = new ConcurrentHashMap<>();
 
     public BackupManager(DatabaseManager dbManager) {
         this.dbManager = dbManager;
@@ -43,12 +47,42 @@ public class BackupManager {
         return dbManager.isRunning(name);
     }
 
+    public boolean hasPendingUpload(String name) {
+        File f = pendingUploads.get(name);
+        if (f == null) {
+            return false;
+        }
+        if (!f.isFile()) {
+            pendingUploads.remove(name, f);
+            return false;
+        }
+        return true;
+    }
+
+    public boolean retryPendingUpload(String name, AppConfig appConfig) {
+        Object lock = backupLocks.computeIfAbsent(name, k -> new Object());
+        synchronized (lock) {
+            File zipArchive = pendingUploads.get(name);
+            if (zipArchive == null || !zipArchive.isFile()) {
+                pendingUploads.remove(name);
+                return false;
+            }
+            boolean gdriveOk = uploadToGoogleDrive(zipArchive, appConfig);
+            boolean serverOk = uploadToServer(zipArchive, appConfig);
+            if (gdriveOk && serverOk) {
+                pendingUploads.remove(name, zipArchive);
+                return true;
+            }
+            return false;
+        }
+    }
+
     public Instant getLatestBackupTime(String dbName) {
         if (!backupsDir.isDirectory()) {
             return null;
         }
         Pattern backupPattern = Pattern.compile(
-                "^" + Pattern.quote(dbName) + "_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.zip$");
+                "^" + Pattern.quote(dbName) + "_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}(?:_\\d+)?\\.zip$");
         File[] allBackups = backupsDir.listFiles((dir, filename) -> backupPattern.matcher(filename).matches());
         if (allBackups == null || allBackups.length == 0) {
             return null;
@@ -101,8 +135,15 @@ public class BackupManager {
             }
 
             String dateStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
-            File sqlDump = new File(backupsDir, name + "_" + dateStr + ".sql");
-            File zipArchive = new File(backupsDir, name + "_" + dateStr + ".zip");
+            String baseName = name + "_" + dateStr;
+            File sqlDump = new File(backupsDir, baseName + ".sql");
+            File zipArchive = new File(backupsDir, baseName + ".zip");
+            int counter = 1;
+            while (sqlDump.exists() || zipArchive.exists()) {
+                sqlDump = new File(backupsDir, baseName + "_" + counter + ".sql");
+                zipArchive = new File(backupsDir, baseName + "_" + counter + ".zip");
+                counter++;
+            }
             DatabaseConfig activeCfg = dbManager.getActiveConfig(name);
             DatabaseConfig effectiveCfg = activeCfg != null ? activeCfg : dbConfig;
             DatabaseManager.ClientTarget target = dbManager.resolveInternalClientTarget(name, effectiveCfg, null);
@@ -133,15 +174,20 @@ public class BackupManager {
                     ProcessBuilder pb = new ProcessBuilder(cmd);
                     BinaryManager.configureLibraryEnvironment(pb.environment(), dbManager.getBinariesDir());
                     pb.redirectOutput(sqlDump);
-                    pb.redirectError(ProcessBuilder.Redirect.INHERIT);
                     Process process = pb.start();
+                    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                    Thread errDrain = startStreamDrain(process.getErrorStream(), errBuf, 16384, "dbc-dump-err");
                     boolean finished = process.waitFor(5, TimeUnit.MINUTES);
                     if (!finished) {
                         process.destroyForcibly();
+                        errDrain.join(1000);
                         throw new RuntimeException("mysqldump timed out after 5 minutes.");
                     }
+                    errDrain.join(2000);
                     if (process.exitValue() != 0) {
-                        throw new RuntimeException("mysqldump failed with exit code " + process.exitValue());
+                        String errText = errBuf.toString(StandardCharsets.UTF_8).trim();
+                        throw new RuntimeException("mysqldump failed with exit code " + process.exitValue()
+                                + (errText.isEmpty() ? "" : ": " + errText));
                     }
                 } finally {
                     Files.deleteIfExists(myCnf);
@@ -181,17 +227,40 @@ public class BackupManager {
                 rotateLocalBackups(name, dbConfig.getMaxLocalBackups());
                 boolean gdriveOk = uploadToGoogleDrive(zipArchive, appConfig);
                 boolean serverOk = uploadToServer(zipArchive, appConfig);
-                return gdriveOk && serverOk;
+                if (gdriveOk && serverOk) {
+                    pendingUploads.remove(name);
+                    return true;
+                }
+                pendingUploads.put(name, zipArchive);
+                return false;
             }
             return false;
         }
+    }
+
+    private static Thread startStreamDrain(InputStream in, ByteArrayOutputStream out, int maxBytes, String threadName) {
+        Thread t = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            try (InputStream is = in) {
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    if (out.size() < maxBytes) {
+                        out.write(buf, 0, Math.min(r, maxBytes - out.size()));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, threadName);
+        t.setDaemon(true);
+        t.start();
+        return t;
     }
 
     private void rotateLocalBackups(String dbName, int maxBackups) {
         if (maxBackups <= 0)
             return;
         Pattern backupPattern = Pattern.compile(
-                "^" + Pattern.quote(dbName) + "_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}\\.zip$");
+                "^" + Pattern.quote(dbName) + "_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}(?:_\\d+)?\\.zip$");
         File[] allBackups = backupsDir.listFiles((dir, filename) -> backupPattern.matcher(filename).matches());
         if (allBackups == null || allBackups.length <= maxBackups)
             return;
@@ -243,19 +312,25 @@ public class BackupManager {
             env.put("RCLONE_CONFIG_GOOGLE_DRIVE_CLIENT_ID", appConfig.getGoogleDrive().getClientId());
             env.put("RCLONE_CONFIG_GOOGLE_DRIVE_CLIENT_SECRET", appConfig.getGoogleDrive().getClientSecret());
             env.put("RCLONE_CONFIG_GOOGLE_DRIVE_TOKEN", appConfig.getGoogleDrive().getDriveToken());
-            pb.inheritIO();
+            pb.redirectErrorStream(true);
             Process process = pb.start();
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            Thread drain = startStreamDrain(process.getInputStream(), outBuf, 32768, "dbc-rclone-out");
             boolean finished = process.waitFor(10, TimeUnit.MINUTES);
             if (!finished) {
                 process.destroyForcibly();
+                drain.join(1000);
                 throw new RuntimeException("Rclone upload timed out after 10 minutes.");
             }
+            drain.join(2000);
             int exitCode = process.exitValue();
             if (exitCode == 0) {
                 System.out.println("Successfully uploaded to Google Drive!");
                 return true;
             }
-            System.err.println("Rclone failed with exit code: " + exitCode);
+            String errText = outBuf.toString(StandardCharsets.UTF_8).trim();
+            System.err.println("Rclone failed with exit code: " + exitCode
+                    + (errText.isEmpty() ? "" : ": " + errText));
             return false;
         } catch (Exception e) {
             System.err.println("Failed to upload to Google Drive: " + e.getMessage());
@@ -288,11 +363,14 @@ public class BackupManager {
             String knownHostsPath = System.getProperty("user.home") + File.separator + ".ssh" + File.separator
                     + "known_hosts";
             File knownHostsFile = new File(knownHostsPath);
+            File sshDir = knownHostsFile.getParentFile();
+            if (sshDir != null && !sshDir.exists()) {
+                sshDir.mkdirs();
+                SecurityUtils.secureDirectory(sshDir.toPath());
+            }
             if (!knownHostsFile.exists()) {
-                if (knownHostsFile.getParentFile() != null) {
-                    knownHostsFile.getParentFile().mkdirs();
-                }
                 knownHostsFile.createNewFile();
+                SecurityUtils.secureFile(knownHostsFile.toPath());
             }
             jsch.setKnownHosts(knownHostsPath);
 
@@ -355,12 +433,15 @@ public class BackupManager {
                 continue;
             currentPath.append(folder).append("/");
             String pathStr = currentPath.toString();
+            String mkdirTarget = pathStr.length() > 1 && pathStr.endsWith("/")
+                    ? pathStr.substring(0, pathStr.length() - 1)
+                    : pathStr;
             try {
-                sftp.stat(pathStr);
+                sftp.stat(mkdirTarget);
             } catch (SftpException e) {
                 if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) {
-                    System.out.println("Remote folder does not exist, creating: " + pathStr);
-                    sftp.mkdir(pathStr);
+                    System.out.println("Remote folder does not exist, creating: " + mkdirTarget);
+                    sftp.mkdir(mkdirTarget);
                 } else if (e.id != ChannelSftp.SSH_FX_PERMISSION_DENIED) {
                     throw e;
                 }

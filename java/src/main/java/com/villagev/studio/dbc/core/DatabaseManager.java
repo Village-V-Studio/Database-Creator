@@ -22,7 +22,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -316,11 +315,16 @@ public final class DatabaseManager {
                 }
                 String name = entry.getKey();
                 DatabaseConfig config = entry.getValue();
+                Process observedProc = activeProcesses.get(name);
+                if (observedProc == null) {
+                    continue;
+                }
                 LogManager.debug("Watchdog checking database '" + name + "' on port " + config.getPort() + "...");
                 if (!isDatabaseAlive(name, config)) {
                     Object dbLock = dbLocks.computeIfAbsent(name, k -> new Object());
                     synchronized (dbLock) {
-                        if (stopping || !activeConfigs.containsKey(name)) {
+                        if (stopping || !activeConfigs.containsKey(name)
+                                || activeProcesses.get(name) != observedProc) {
                             continue;
                         }
                         System.err.println("\n[WATCHDOG] WARNING: Database '" + name + "' on port " + config.getPort()
@@ -339,6 +343,16 @@ public final class DatabaseManager {
                 }
             }
         }, 30, 30, TimeUnit.SECONDS);
+    }
+
+    public List<String> getRunningNames() {
+        List<String> out = new ArrayList<>();
+        for (String name : new ArrayList<>(activeProcesses.keySet())) {
+            if (isRunning(name)) {
+                out.add(name);
+            }
+        }
+        return out;
     }
 
     public boolean isRunning(String name) {
@@ -399,6 +413,12 @@ public final class DatabaseManager {
         }
     }
 
+    private static boolean isDataDirInitialized(File dataDir) {
+        File mysqlSysDir = new File(dataDir, "mysql");
+        String[] list = mysqlSysDir.isDirectory() ? mysqlSysDir.list() : null;
+        return list != null && list.length > 0;
+    }
+
     private void initializeDataDirIfNeeded(File dataDir) throws Exception {
         recoverMisplacedDataDirIfNeeded(dataDir);
         Path dataPath = dataDir.toPath().toAbsolutePath().normalize();
@@ -413,8 +433,7 @@ public final class DatabaseManager {
             Files.deleteIfExists(siblingMarker);
         }
 
-        File mysqlSysDir = new File(dataDir, "mysql");
-        if (mysqlSysDir.isDirectory() && mysqlSysDir.list() != null && mysqlSysDir.list().length > 0) {
+        if (isDataDirInitialized(dataDir)) {
             LogManager.debug("Data directory '" + dataDir.getPath() + "' is already initialized.");
             return;
         }
@@ -433,16 +452,50 @@ public final class DatabaseManager {
         SecurityUtils.secureFile(siblingMarker);
 
         runDbInstaller(dataDir);
-        if (new File(dataDir, "mysql").isDirectory()) {
+        if (isDataDirInitialized(dataDir)) {
             SecurityUtils.secureDirectory(dataPath);
             Files.deleteIfExists(siblingMarker);
             Files.deleteIfExists(legacyMarker);
         }
     }
 
+    private static String runCapturedInstaller(ProcessBuilder pb, int timeoutSeconds)
+            throws IOException, InterruptedException {
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        Thread drain = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            try (InputStream is = p.getInputStream()) {
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    if (captured.size() < 32768) {
+                        captured.write(buf, 0, Math.min(r, 32768 - captured.size()));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, "dbc-installer-drain");
+        drain.setDaemon(true);
+        drain.start();
+        boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+        if (!finished) {
+            p.destroyForcibly();
+            drain.join(1000);
+            return "timed out after " + timeoutSeconds + "s";
+        }
+        drain.join(2000);
+        if (p.exitValue() == 0) {
+            return null;
+        }
+        String details = captured.toString(StandardCharsets.UTF_8).trim();
+        return details.isEmpty() ? ("exit code " + p.exitValue()) : details;
+    }
+
     private void runDbInstaller(File dataDir) throws Exception {
         String ext = BinaryManager.isWindows() ? ".exe" : "";
         File binDir = new File(binariesDir, "bin");
+        String lastError = "";
 
         if (BinaryManager.isWindows()) {
             for (String exeName : new String[] { "mysql_install_db.exe", "mariadb-install-db.exe" }) {
@@ -453,36 +506,14 @@ public final class DatabaseManager {
                             "--datadir=" + dataDir.getCanonicalPath());
                     pb.directory(binariesDir.getAbsoluteFile());
                     BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-                    pb.redirectErrorStream(true);
-                    Process p = pb.start();
-                    ByteArrayOutputStream captured = new ByteArrayOutputStream();
-                    Thread drain = new Thread(() -> {
-                        byte[] buf = new byte[4096];
-                        try (InputStream is = p.getInputStream()) {
-                            int r;
-                            while ((r = is.read(buf)) != -1) {
-                                if (captured.size() < 32768) {
-                                    captured.write(buf, 0, Math.min(r, 32768 - captured.size()));
-                                }
-                            }
-                        } catch (IOException ignored) {
-                        }
-                    }, "dbc-installer-drain");
-                    drain.setDaemon(true);
-                    drain.start();
-                    boolean finished = p.waitFor(120, TimeUnit.SECONDS);
-                    if (!finished) {
-                        p.destroyForcibly();
-                        drain.join(1000);
-                        throw new RuntimeException("Windows DB initialization timed out.");
-                    }
-                    drain.join(2000);
-                    if (new File(dataDir, "mysql").isDirectory()) {
+                    String err = runCapturedInstaller(pb, 120);
+                    if (err == null && isDataDirInitialized(dataDir)) {
                         return;
                     }
-                    String details = captured.toString(StandardCharsets.UTF_8).trim();
-                    throw new RuntimeException("Windows DB installer exited with code " + p.exitValue()
-                            + (details.isEmpty() ? "" : ": " + details));
+                    lastError = err != null ? err : "data directory remained incomplete";
+                    cleanPartialInitDir(dataDir.toPath());
+                    Files.deleteIfExists(dataDir.toPath());
+                    throw new RuntimeException("Windows DB installer failed: " + lastError);
                 }
             }
         }
@@ -507,17 +538,14 @@ public final class DatabaseManager {
                         "--basedir=.");
                 pb.directory(binariesDir.getAbsoluteFile());
                 BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-                Process p = pb.start();
-                boolean finished = p.waitFor(120, TimeUnit.SECONDS);
-                if (!finished) {
-                    p.destroyForcibly();
-                }
-                if (new File(dataDir, "mysql").isDirectory()) {
+                String err = runCapturedInstaller(pb, 120);
+                if (err == null && isDataDirInitialized(dataDir)) {
                     LogManager.debug("POSIX DB initialization completed successfully.");
                     return;
                 }
+                lastError = err != null ? err : "data directory remained incomplete";
+                LogManager.debug("DB installer candidate '" + relCandidate + "' failed: " + lastError);
+                cleanPartialInitDir(dataDir.toPath());
             }
         }
 
@@ -534,15 +562,11 @@ public final class DatabaseManager {
                 "--basedir=" + binariesDir.getAbsolutePath());
         pb.directory(binariesDir.getAbsoluteFile());
         BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-        pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-        pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-        Process p = pb.start();
-        boolean finished = p.waitFor(120, TimeUnit.SECONDS);
-        if (!finished) {
-            p.destroyForcibly();
-        }
-        if (!new File(dataDir, "mysql").isDirectory()) {
-            throw new RuntimeException("Database initialization failed for " + dataDir.getName());
+        String err = runCapturedInstaller(pb, 120);
+        if (err != null || !isDataDirInitialized(dataDir)) {
+            cleanPartialInitDir(dataDir.toPath());
+            String reason = err != null ? err : (lastError.isEmpty() ? "unknown error" : lastError);
+            throw new RuntimeException("Database initialization failed for " + dataDir.getName() + ": " + reason);
         }
     }
 
@@ -780,7 +804,7 @@ public final class DatabaseManager {
                 "--bootstrap");
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(binariesDir.getAbsoluteFile());
-        pb.environment().put("TZ", TimeZone.getDefault().getID());
+        LogManager.configureProcessTimezone(pb.environment());
         BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
         pb.redirectErrorStream(true);
         Process proc = pb.start();
@@ -911,9 +935,9 @@ public final class DatabaseManager {
                 System.err.println("Database configuration for '" + name + "' is missing.");
                 return false;
             }
-            if (!name.matches("^[a-zA-Z0-9_-]+$")) {
+            if (!name.matches("^[a-zA-Z0-9_-]{1,64}$")) {
                 System.err.println("Invalid database name: '" + name
-                        + "'. Only alphanumeric characters, hyphens, and underscores are allowed.");
+                        + "'. Only 1-64 alphanumeric characters, hyphens, and underscores are allowed.");
                 return false;
             }
             if (config.getPort() <= 0 || config.getPort() > 65535) {
@@ -923,9 +947,9 @@ public final class DatabaseManager {
             String safeUser = (config.getUsername() == null || config.getUsername().isEmpty())
                     ? "root"
                     : config.getUsername();
-            if (!safeUser.matches("^[a-zA-Z0-9_]+$")) {
+            if (!safeUser.matches("^[a-zA-Z0-9_]{1,80}$")) {
                 System.err.println("Invalid username for database '" + name
-                        + "': must only contain alphanumeric characters and underscores.");
+                        + "': must be 1-80 alphanumeric characters and underscores.");
                 return false;
             }
 
@@ -1027,8 +1051,18 @@ public final class DatabaseManager {
                     }
                 }
 
+                String tzArg = LogManager.getMariadbTimezoneArg();
+                if (tzArg != null) {
+                    cmd.add(tzArg);
+                }
+
+                Path socketPath = null;
                 if (!BinaryManager.isWindows()) {
-                    Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+                    socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+                    try {
+                        Files.deleteIfExists(socketPath);
+                    } catch (IOException ignored) {
+                    }
                     cmd.add("--socket=" + socketPath.toAbsolutePath());
                 }
                 if (!cleanBindIp.equals("%")) {
@@ -1038,7 +1072,7 @@ public final class DatabaseManager {
                 LogManager.debug("Launching MariaDB daemon for '" + name + "' at " + dataDir.getAbsolutePath());
                 ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.directory(binariesDir.getAbsoluteFile());
-                pb.environment().put("TZ", TimeZone.getDefault().getID());
+                LogManager.configureProcessTimezone(pb.environment());
                 BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
                 pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
                 pb.redirectErrorStream(true);
@@ -1059,6 +1093,17 @@ public final class DatabaseManager {
 
                 if (!started) {
                     proc.destroyForcibly();
+                    try {
+                        proc.waitFor(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (socketPath != null) {
+                        try {
+                            Files.deleteIfExists(socketPath);
+                        } catch (IOException ignored) {
+                        }
+                    }
                     String details = readTailFromOffset(errLogFile, logOffset);
                     throw new RuntimeException(
                             "Database process for " + name + " failed to start on port " + config.getPort()
