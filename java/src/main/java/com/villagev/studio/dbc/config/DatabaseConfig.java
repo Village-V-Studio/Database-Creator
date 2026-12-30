@@ -1,11 +1,20 @@
 package com.villagev.studio.dbc.config;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.List;
+import java.util.Locale;
 
 public class DatabaseConfig {
+    public static final List<String> SUPPORTED_ENGINES = List.of("mariadb", "redis", "valkey");
+
+    @JsonAlias("type")
+    private String engine = "mariadb";
     private String ip = "127.0.0.1";
     private int port = 3306;
+    private boolean portExplicitlySet = false;
     private String username = "root";
+    private boolean usernameExplicitlySet = false;
     private char[] password = "password".toCharArray();
 
     @JsonProperty("auto-start")
@@ -46,6 +55,42 @@ public class DatabaseConfig {
     @JsonProperty("ssl-key")
     private String sslKey = "";
 
+    public static String normalizeEngine(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "mariadb";
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        if ("mysql".equals(norm)) {
+            return "mariadb";
+        }
+        if (SUPPORTED_ENGINES.contains(norm)) {
+            return norm;
+        }
+        throw new IllegalArgumentException("Unsupported database engine '" + raw
+                + "'. Supported: " + String.join(", ", SUPPORTED_ENGINES));
+    }
+
+    public String getEngine() {
+        return normalizeEngine(engine);
+    }
+
+    public void setEngine(String engine) {
+        this.engine = normalizeEngine(engine);
+    }
+
+    public boolean isRedisFamily() {
+        String norm = getEngine();
+        return "redis".equals(norm) || "valkey".equals(norm);
+    }
+
+    public String displayEngine() {
+        return switch (getEngine()) {
+            case "redis" -> "Redis";
+            case "valkey" -> "Valkey";
+            default -> "MariaDB";
+        };
+    }
+
     public String getIp() {
         return ip;
     }
@@ -55,19 +100,37 @@ public class DatabaseConfig {
     }
 
     public int getPort() {
-        return port;
+        if (portExplicitlySet && port > 0 && port <= 65535) {
+            return port;
+        }
+        return isRedisFamily() ? 6379 : 3306;
     }
 
     public void setPort(int port) {
-        this.port = (port > 0 && port <= 65535) ? port : 3306;
+        if (port > 0 && port <= 65535) {
+            this.port = port;
+            this.portExplicitlySet = true;
+        } else {
+            this.portExplicitlySet = false;
+            this.port = isRedisFamily() ? 6379 : 3306;
+        }
     }
 
     public String getUsername() {
-        return username;
+        if (usernameExplicitlySet && username != null && !username.isBlank()) {
+            return username;
+        }
+        return isRedisFamily() ? "default" : "root";
     }
 
     public void setUsername(String username) {
-        this.username = username != null && !username.isBlank() ? username.trim() : "root";
+        if (username != null && !username.isBlank()) {
+            this.username = username.trim();
+            this.usernameExplicitlySet = true;
+        } else {
+            this.usernameExplicitlySet = false;
+            this.username = isRedisFamily() ? "default" : "root";
+        }
     }
 
     public char[] getPassword() {
@@ -184,9 +247,12 @@ public class DatabaseConfig {
 
     public DatabaseConfig copy() {
         DatabaseConfig c = new DatabaseConfig();
+        c.engine = this.engine;
         c.ip = this.ip;
         c.port = this.port;
+        c.portExplicitlySet = this.portExplicitlySet;
         c.username = this.username;
+        c.usernameExplicitlySet = this.usernameExplicitlySet;
         c.password = this.password != null ? this.password.clone() : new char[0];
         c.autoStart = this.autoStart;
         c.autoBackup = this.autoBackup;

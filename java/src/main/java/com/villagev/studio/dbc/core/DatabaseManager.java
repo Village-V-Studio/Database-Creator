@@ -35,16 +35,19 @@ public final class DatabaseManager {
 
     private static final long MAX_ERROR_LOG_BYTES = 10L * 1024L * 1024L;
     public static final String INIT_MARKER_NAME = ".dbc_initializing";
+    public static final String MANAGED_USER_MARKER_NAME = ".dbc_managed_user";
 
     private final Map<String, Process> activeProcesses = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> activeConfigs = new ConcurrentHashMap<>();
     private final Map<String, Path> activeCaPaths = new ConcurrentHashMap<>();
+    private final Map<String, TlsManager.TlsBundle> activeTlsBundles = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeTlsFingerprints = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> dbLocks = new ConcurrentHashMap<>();
     private final Object portCheckLock = new Object();
     private final Map<Integer, String> startingPorts = new ConcurrentHashMap<>();
     private final File databasesDir = new File("databases");
     private final File binariesDir;
+    private volatile File redisBinariesDir;
     private final TlsManager tlsManager;
     private final ScheduledExecutorService watchdogExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "dbc-watchdog");
@@ -54,19 +57,38 @@ public final class DatabaseManager {
     private volatile boolean stopping = false;
 
     public DatabaseManager() {
+        this(null);
+    }
+
+    public DatabaseManager(AppConfig appConfig) {
         if (!databasesDir.exists()) {
             databasesDir.mkdirs();
         }
         SecurityUtils.secureDirectory(databasesDir.toPath());
         this.tlsManager = new TlsManager(Path.of("certs"), databasesDir.toPath());
         this.binariesDir = BinaryManager.resolveBinariesDir(new File("mariaDB_binaries"));
-        BinaryManager.ensureBinaries(this.binariesDir);
+        boolean shouldEnsureMariaDb = appConfig == null
+                || appConfig.getDatabases() == null
+                || appConfig.getDatabases().isEmpty()
+                || appConfig.getDatabases().values().stream().anyMatch(db -> !db.isRedisFamily());
+        if (shouldEnsureMariaDb) {
+            BinaryManager.ensureBinaries(this.binariesDir);
+        }
         cleanupZombies();
         startWatchdog();
     }
 
-    public DatabaseManager(AppConfig appConfig) {
-        this();
+    private File getOrResolveRedisBinariesDir() {
+        synchronized (portCheckLock) {
+            if (redisBinariesDir == null) {
+                redisBinariesDir = RedisEngine.resolveBinariesDir(new File("redis_binaries"));
+            }
+            return redisBinariesDir;
+        }
+    }
+
+    public File getDatabasesDir() {
+        return databasesDir.getAbsoluteFile();
     }
 
     public static String normalizeBindAddress(String configuredIp) {
@@ -91,38 +113,137 @@ public final class DatabaseManager {
         return ip;
     }
 
+    private Map<Long, Path> collectPidFiles() {
+        Map<Long, Path> pidFiles = new java.util.HashMap<>();
+        long myPid = ProcessHandle.current().pid();
+        File[] subDirs = databasesDir.listFiles();
+        if (subDirs == null) {
+            return pidFiles;
+        }
+        for (File sub : subDirs) {
+            Path subPath = sub.toPath();
+            if (Files.isSymbolicLink(subPath) || !sub.isDirectory()) {
+                continue;
+            }
+            for (String fname : new String[] { "redis.pid", "mysql.pid" }) {
+                Path pf = subPath.resolve(fname);
+                if (Files.isSymbolicLink(pf)
+                        || !Files.isRegularFile(pf, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                try {
+                    String raw = Files.readString(pf, StandardCharsets.UTF_8).trim();
+                    long pid = Long.parseLong(raw);
+                    if (pid > 1 && pid != myPid) {
+                        var ph = ProcessHandle.of(pid);
+                        if (ph.isPresent() && ph.get().isAlive()) {
+                            pidFiles.put(pid, pf);
+                        } else {
+                            Files.deleteIfExists(pf);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return pidFiles;
+    }
+
+    private static String normalizePathLower(Path p) {
+        try {
+            return p.toRealPath().toString().replace("\\", "/").toLowerCase(Locale.ROOT);
+        } catch (IOException e) {
+            return p.toAbsolutePath().normalize().toString().replace("\\", "/").toLowerCase(Locale.ROOT);
+        }
+    }
+
     private void cleanupZombies() {
-        String exactBinPath = binariesDir.getAbsolutePath().replace("\\", "/").toLowerCase(Locale.ROOT);
-        String exactDataPath = databasesDir.getAbsolutePath().replace("\\", "/").toLowerCase(Locale.ROOT);
+        String exactBinPath = normalizePathLower(binariesDir.toPath());
+        String exactRedisBinPath = normalizePathLower(Path.of("redis_binaries"));
+        String exactDataPath = normalizePathLower(databasesDir.toPath());
+        Map<Long, Path> pidFiles = collectPidFiles();
+        long myPid = ProcessHandle.current().pid();
         LogManager.debug("Scanning for orphaned database processes matching: " + exactDataPath);
         ProcessHandle.allProcesses().forEach(p -> {
-            p.info().command().ifPresent(cmd -> {
-                String normalizedCmd = cmd.replace("\\", "/").toLowerCase(Locale.ROOT);
-                boolean isDbBinary = normalizedCmd.endsWith("/mysqld")
-                        || normalizedCmd.endsWith("/mysqld.exe")
-                        || normalizedCmd.endsWith("/mariadbd")
-                        || normalizedCmd.endsWith("/mariadbd.exe");
-                String cmdLine = p.info().commandLine().orElse("").replace("\\", "/").toLowerCase(Locale.ROOT);
-                boolean matchesOurData = cmdLine.contains(exactDataPath + "/")
-                        || cmdLine.contains(exactDataPath + " ")
-                        || cmdLine.endsWith(exactDataPath);
-                boolean matchesOurBin = cmdLine.isEmpty() && (normalizedCmd.contains(exactBinPath + "/")
-                        || normalizedCmd.equals(exactBinPath));
-                if (isDbBinary && (matchesOurData || matchesOurBin)) {
-                    System.out.println("Cleaning up orphaned database process from previous run: " + p.pid());
-                    p.destroy();
-                    try {
-                        for (int i = 0; i < 6 && p.isAlive(); i++) {
-                            Thread.sleep(500);
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (p.isAlive()) {
-                        p.destroyForcibly();
+            if (p.pid() == myPid) {
+                return;
+            }
+            String cmd = p.info().command().orElse("");
+            String normalizedCmd = cmd.replace("\\", "/").toLowerCase(Locale.ROOT);
+            String cmdLineRaw = p.info().commandLine().orElse("");
+            String cmdLine = cmdLineRaw.replace("\\", "/").toLowerCase(Locale.ROOT);
+            boolean isDbBinary = normalizedCmd.endsWith("/mysqld")
+                    || normalizedCmd.endsWith("/mysqld.exe")
+                    || normalizedCmd.endsWith("/mariadbd")
+                    || normalizedCmd.endsWith("/mariadbd.exe")
+                    || normalizedCmd.endsWith("/redis-server")
+                    || normalizedCmd.endsWith("/redis-server.exe")
+                    || normalizedCmd.endsWith("/valkey-server")
+                    || normalizedCmd.endsWith("/valkey-server.exe");
+            if (!isDbBinary && normalizedCmd.isEmpty() && !cmdLine.isEmpty()) {
+                isDbBinary = cmdLine.contains("mysqld")
+                        || cmdLine.contains("mariadbd")
+                        || cmdLine.contains("redis-server")
+                        || cmdLine.contains("valkey-server");
+            }
+            if (!isDbBinary) {
+                return;
+            }
+
+            boolean matchesOurData = cmdLine.contains(exactDataPath + "/")
+                    || cmdLine.contains(exactDataPath + " ")
+                    || cmdLine.endsWith(exactDataPath);
+            boolean matchesOurBin = cmdLine.isEmpty() && (normalizedCmd.contains(exactBinPath + "/")
+                    || normalizedCmd.equals(exactBinPath)
+                    || normalizedCmd.contains(exactRedisBinPath + "/")
+                    || normalizedCmd.equals(exactRedisBinPath));
+
+            String procCwd = null;
+            boolean matchesProcCwd = false;
+            try {
+                Path cwdLink = Path.of("/proc/" + p.pid() + "/cwd");
+                if (Files.isSymbolicLink(cwdLink)) {
+                    procCwd = Files.readSymbolicLink(cwdLink).toAbsolutePath().normalize()
+                            .toString().replace("\\", "/").toLowerCase(Locale.ROOT);
+                    if (procCwd.equals(exactDataPath) || procCwd.startsWith(exactDataPath + "/")) {
+                        matchesProcCwd = true;
                     }
                 }
-            });
+            } catch (Exception ignored) {
+                procCwd = null;
+            }
+
+            boolean matchesPidFile = false;
+            if (pidFiles.containsKey(p.pid())) {
+                if (procCwd == null) {
+                    matchesPidFile = true;
+                } else if (procCwd.equals(exactDataPath) || procCwd.startsWith(exactDataPath + "/")
+                        || procCwd.equals(exactBinPath) || procCwd.startsWith(exactBinPath + "/")) {
+                    matchesPidFile = true;
+                }
+            }
+
+            if (matchesOurData || matchesProcCwd || matchesPidFile || matchesOurBin) {
+                System.out.println("Cleaning up orphaned database process from previous run: " + p.pid());
+                p.destroy();
+                try {
+                    for (int i = 0; i < 6 && p.isAlive(); i++) {
+                        Thread.sleep(500);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                if (p.isAlive()) {
+                    p.destroyForcibly();
+                }
+                Path pf = pidFiles.remove(p.pid());
+                if (pf != null) {
+                    try {
+                        Files.deleteIfExists(pf);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
         });
     }
 
@@ -146,6 +267,10 @@ public final class DatabaseManager {
 
     public Path getActiveCaPath(String name) {
         return activeCaPaths.get(name);
+    }
+
+    public TlsManager.TlsBundle getActiveTlsBundle(String name) {
+        return activeTlsBundles.get(name);
     }
 
     public boolean hasActiveTlsFilesChanged(String name) {
@@ -223,6 +348,16 @@ public final class DatabaseManager {
     }
 
     private boolean checkDatabaseResponsiveOnce(String name, DatabaseConfig config, Path overrideCaPath) {
+        return checkDatabaseResponsiveOnce(name, config, overrideCaPath, null);
+    }
+
+    private boolean checkDatabaseResponsiveOnce(String name, DatabaseConfig config, Path overrideCaPath,
+            TlsManager.TlsBundle overrideTlsBundle) {
+        if (config.isRedisFamily()) {
+            TlsManager.TlsBundle bundle = overrideTlsBundle != null ? overrideTlsBundle : activeTlsBundles.get(name);
+            Path caPath = overrideCaPath != null ? overrideCaPath : activeCaPaths.get(name);
+            return RedisEngine.ping(name, config, bundle, caPath);
+        }
         String host = resolveConnectHost(config.getIp());
         String osExt = BinaryManager.isWindows() ? ".exe" : "";
         File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
@@ -657,6 +792,13 @@ public final class DatabaseManager {
 
     static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp,
             boolean ssl, boolean requireSecureTransport, boolean requireX509, String allowedHosts) throws IOException {
+        writeBootstrapSql(out, dbName, safeUser, password, cleanBindIp, ssl, requireSecureTransport, requireX509,
+                allowedHosts, "");
+    }
+
+    static void writeBootstrapSql(Appendable out, String dbName, String safeUser, char[] password, String cleanBindIp,
+            boolean ssl, boolean requireSecureTransport, boolean requireX509, String allowedHosts, String previousUser)
+            throws IOException {
         char[] safePassword = (password != null) ? password : new char[0];
         String sysUser = System.getProperty("user.name", "root");
         String localHostname = "";
@@ -709,6 +851,17 @@ public final class DatabaseManager {
             out.append("';\n");
             out.append("DELETE FROM mysql.db WHERE User='");
             SecurityUtils.appendSqlEscaped(out, sysUser.toCharArray());
+            out.append("';\n");
+        }
+        if (previousUser != null
+                && previousUser.matches("^[a-zA-Z0-9_]{1,80}$")
+                && !previousUser.equalsIgnoreCase("root")
+                && !previousUser.equalsIgnoreCase(safeUser)) {
+            out.append("DELETE FROM mysql.global_priv WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, previousUser.toCharArray());
+            out.append("';\n");
+            out.append("DELETE FROM mysql.db WHERE User='");
+            SecurityUtils.appendSqlEscaped(out, previousUser.toCharArray());
             out.append("';\n");
         }
         out.append("FLUSH PRIVILEGES;\n");
@@ -825,10 +978,25 @@ public final class DatabaseManager {
         drainThread.setDaemon(true);
         drainThread.start();
 
+        Path markerPath = dataDir.toPath().resolve(MANAGED_USER_MARKER_NAME);
+        String prevUser = "";
+        if (!Files.isSymbolicLink(markerPath)
+                && Files.isRegularFile(markerPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                String rawPrev = Files.readString(markerPath, StandardCharsets.UTF_8).trim();
+                if (rawPrev.matches("^[a-zA-Z0-9_]{1,80}$")) {
+                    prevUser = rawPrev;
+                }
+            } catch (IOException ignored) {
+                prevUser = "";
+            }
+        }
+        final String effectivePrevUser = prevUser;
+
         try (BufferedWriter w = new BufferedWriter(
                 new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
             writeBootstrapSql(w, dbName, safeUser, password, cleanBindIp, ssl, requireSecureTransport, requireX509,
-                    allowedHosts);
+                    allowedHosts, effectivePrevUser);
         }
 
         boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
@@ -845,6 +1013,24 @@ public final class DatabaseManager {
                     "MariaDB bootstrap failed (exit " + proc.exitValue() + ") for " + dbName
                             + (details.isEmpty() ? "" : ": " + details));
         }
+
+        if (Files.isSymbolicLink(markerPath)) {
+            throw new SecurityException("Refusing to write symlinked managed-user marker: " + markerPath);
+        }
+        if (markerPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> perms = java.util.EnumSet.of(
+                    java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+            Files.deleteIfExists(markerPath);
+            try (java.io.OutputStream out = Files.newOutputStream(markerPath,
+                    java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+                out.write((safeUser + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+            Files.setPosixFilePermissions(markerPath, perms);
+        } else {
+            Files.writeString(markerPath, safeUser + "\n", StandardCharsets.UTF_8);
+        }
+        SecurityUtils.secureFile(markerPath);
     }
 
     private static void writeUserCredentials(Appendable out, String user, String host, char[] password,
@@ -871,10 +1057,14 @@ public final class DatabaseManager {
     }
 
     private File prepareErrorLogFile(File dataDir) {
-        File errLogFile = new File(dataDir, "mariadb_error.log");
+        return prepareErrorLogFile(dataDir, "mariadb_error.log");
+    }
+
+    private File prepareErrorLogFile(File dataDir, String filename) {
+        File errLogFile = new File(dataDir, filename);
         try {
             if (errLogFile.exists() && errLogFile.length() > MAX_ERROR_LOG_BYTES) {
-                File oldLog = new File(dataDir, "mariadb_error.log.old");
+                File oldLog = new File(dataDir, filename + ".old");
                 Files.move(errLogFile.toPath(), oldLog.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
             if (!errLogFile.exists()) {
@@ -944,12 +1134,16 @@ public final class DatabaseManager {
                 System.err.println("Invalid port for database '" + name + "': " + config.getPort());
                 return false;
             }
+            boolean isRedis = config.isRedisFamily();
             String safeUser = (config.getUsername() == null || config.getUsername().isEmpty())
-                    ? "root"
+                    ? (isRedis ? "default" : "root")
                     : config.getUsername();
-            if (!safeUser.matches("^[a-zA-Z0-9_]{1,80}$")) {
+            String userRegex = isRedis ? "^[a-zA-Z0-9_.-]{1,80}$" : "^[a-zA-Z0-9_]{1,80}$";
+            if (!safeUser.matches(userRegex)) {
                 System.err.println("Invalid username for database '" + name
-                        + "': must be 1-80 alphanumeric characters and underscores.");
+                        + (isRedis
+                                ? "': must be 1-80 alphanumeric characters, '_', '.', or '-'."
+                                : "': must be 1-80 alphanumeric characters and underscores."));
                 return false;
             }
 
@@ -973,15 +1167,8 @@ public final class DatabaseManager {
             }
 
             try {
-                System.out.println("Starting database: " + name + " on port " + config.getPort() + "...");
-                synchronized (portCheckLock) {
-                    if (activeProcesses.isEmpty()) {
-                        if (!BinaryManager.ensureBinaries(binariesDir)) {
-                            return false;
-                        }
-                    }
-                    BinaryManager.ensureExecutablePermissions(binariesDir);
-                }
+                System.out.println("Starting " + config.displayEngine() + " database: " + name
+                        + " on port " + config.getPort() + "...");
 
                 String cleanBindIp = normalizeBindAddress(config.getIp());
                 if (!cleanBindIp.matches("^[a-zA-Z0-9.:_-]+$") && !cleanBindIp.equals("%")) {
@@ -996,6 +1183,35 @@ public final class DatabaseManager {
                 }
 
                 File dataDir = new File(databasesDir, name);
+                if (isRedis) {
+                    if (new File(dataDir, "mysql").isDirectory()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains MariaDB data ('mysql/'). "
+                                + "Refusing to start as Redis/Valkey.");
+                        return false;
+                    }
+                    return startRedisDatabase(name, config, dataDir);
+                }
+                if (new File(dataDir, "redis.conf").exists() || new File(dataDir, "dump.rdb").exists()) {
+                    System.err.println("Failed to start database " + name + ": directory '"
+                            + dataDir.getPath() + "' contains Redis/Valkey data ('redis.conf'/'dump.rdb'). "
+                            + "Refusing to start as MariaDB.");
+                    return false;
+                }
+
+                synchronized (portCheckLock) {
+                    boolean hasActiveMariaDb = activeConfigs.entrySet().stream().anyMatch(e -> {
+                        Process p = activeProcesses.get(e.getKey());
+                        return p != null && p.isAlive() && !e.getValue().isRedisFamily();
+                    });
+                    if (!hasActiveMariaDb) {
+                        if (!BinaryManager.ensureBinaries(binariesDir)) {
+                            return false;
+                        }
+                    }
+                    BinaryManager.ensureExecutablePermissions(binariesDir);
+                }
+
                 initializeDataDirIfNeeded(dataDir);
 
                 TlsManager.TlsBundle tlsBundle = null;
@@ -1118,6 +1334,7 @@ public final class DatabaseManager {
                     } else {
                         activeCaPaths.remove(name);
                     }
+                    activeTlsBundles.remove(name);
                     if (tlsFingerprints != null) {
                         activeTlsFingerprints.put(name, tlsFingerprints);
                     } else {
@@ -1137,12 +1354,130 @@ public final class DatabaseManager {
         }
     }
 
+    private boolean startRedisDatabase(String name, DatabaseConfig config, File dataDir) throws Exception {
+        if (!config.getAllowedHosts().isBlank()) {
+            System.out.println("[WARNING] Database '" + name + "' uses " + config.displayEngine()
+                    + ", which does not enforce allowed-hosts internally. Restrict access via bind IP and firewall rules.");
+        }
+        File redisBinDir = getOrResolveRedisBinariesDir();
+        if (!RedisEngine.ensureBinaries(redisBinDir, config.isSsl(), config.getEngine())) {
+            return false;
+        }
+        File serverExe = RedisEngine.findServerExe(redisBinDir, config.getEngine());
+        if (serverExe == null) {
+            throw new IllegalStateException("Could not find redis-server/valkey-server in "
+                    + new File(redisBinDir, "bin").getAbsolutePath());
+        }
+        RedisEngine.ServerCapabilities caps = RedisEngine.detectServerCapabilities(serverExe, redisBinDir);
+        if (!caps.ok()) {
+            throw new IllegalStateException("Redis/Valkey binary failed --version check: " + serverExe.getPath());
+        }
+        if (config.isSsl() && !caps.supportsTls()) {
+            throw new IllegalStateException("TLS is enabled for '" + name + "', but '" + serverExe.getName()
+                    + "' was built without TLS support.");
+        }
+
+        if (!dataDir.exists()) {
+            dataDir.mkdirs();
+        }
+        SecurityUtils.secureDirectory(dataDir.toPath());
+
+        TlsManager.TlsBundle tlsBundle = null;
+        List<String> tlsFingerprints = null;
+        if (config.isSsl()) {
+            tlsBundle = tlsManager.ensureDatabaseTls(name, config);
+            tlsFingerprints = readTlsFingerprints(List.of(
+                    tlsBundle.caPath(), tlsBundle.serverCertPath(), tlsBundle.serverKeyPath()));
+        }
+
+        Path socketPath = null;
+        if (!BinaryManager.isWindows()) {
+            socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+            try {
+                Files.deleteIfExists(socketPath);
+            } catch (IOException ignored) {
+            }
+        }
+
+        File errLogFile = prepareErrorLogFile(dataDir, "redis_error.log");
+        long logOffset = errLogFile.exists() ? errLogFile.length() : 0L;
+
+        Path confPath = dataDir.toPath().resolve("redis.conf");
+        RedisEngine.writeRedisConf(confPath, dataDir.toPath(), config, socketPath, tlsBundle, caps.majorVersion());
+
+        LogManager.debug("Launching " + config.displayEngine() + " daemon for '" + name + "' at "
+                + dataDir.getAbsolutePath());
+        ProcessBuilder pb = new ProcessBuilder(
+                serverExe.getAbsolutePath(),
+                confPath.toAbsolutePath().normalize().toString());
+        pb.directory(dataDir.getAbsoluteFile());
+        LogManager.configureProcessTimezone(pb.environment());
+        RedisEngine.configureLibraryEnvironment(pb.environment(), redisBinDir);
+        pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+
+        Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
+        boolean started = false;
+        for (int i = 0; i < 60; i++) {
+            if (!proc.isAlive()) {
+                break;
+            }
+            if (checkDatabaseResponsiveOnce(name, config, startedCaPath, tlsBundle) && proc.isAlive()) {
+                started = true;
+                break;
+            }
+            Thread.sleep(500);
+        }
+
+        if (!started) {
+            proc.destroyForcibly();
+            try {
+                proc.waitFor(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            if (socketPath != null) {
+                try {
+                    Files.deleteIfExists(socketPath);
+                } catch (IOException ignored) {
+                }
+            }
+            String details = readTailFromOffset(errLogFile, logOffset);
+            throw new RuntimeException(config.displayEngine() + " process for " + name
+                    + " failed to start on port " + config.getPort() + details);
+        }
+
+        synchronized (portCheckLock) {
+            activeProcesses.put(name, proc);
+            activeConfigs.put(name, config.copy());
+            if (startedCaPath != null) {
+                activeCaPaths.put(name, startedCaPath);
+            } else {
+                activeCaPaths.remove(name);
+            }
+            if (tlsBundle != null) {
+                activeTlsBundles.put(name, tlsBundle);
+            } else {
+                activeTlsBundles.remove(name);
+            }
+            if (tlsFingerprints != null) {
+                activeTlsFingerprints.put(name, tlsFingerprints);
+            } else {
+                activeTlsFingerprints.remove(name);
+            }
+        }
+        System.out.println("Database " + name + " (" + config.displayEngine() + ") successfully started!");
+        return true;
+    }
+
     public void stopDatabase(String name) {
         Object dbLock = dbLocks.computeIfAbsent(name, k -> new Object());
         synchronized (dbLock) {
             Process proc;
             DatabaseConfig config;
             Path caPath;
+            TlsManager.TlsBundle tlsBundle;
             synchronized (portCheckLock) {
                 if (!activeProcesses.containsKey(name)) {
                     System.out.println("Database " + name + " is not running (already stopped).");
@@ -1151,47 +1486,55 @@ public final class DatabaseManager {
                 proc = activeProcesses.remove(name);
                 config = activeConfigs.remove(name);
                 caPath = activeCaPaths.remove(name);
+                tlsBundle = activeTlsBundles.remove(name);
                 activeTlsFingerprints.remove(name);
             }
             if (proc != null) {
                 try {
                     System.out.println("Stopping database: " + name + "...");
                     if (config != null && proc.isAlive()) {
-                        String osExt = BinaryManager.isWindows() ? ".exe" : "";
-                        File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
-                        if (!mysqladmin.exists()) {
-                            mysqladmin = new File(new File(binariesDir, "bin"), "mariadb-admin" + osExt);
-                        }
-                        if (mysqladmin.exists()) {
-                            ClientTarget target = resolveInternalClientTarget(name, config, caPath);
-                            Path myCnf = SecurityUtils.createSecureTempFile("myadmin_", ".cnf");
-                            try {
-                                SecurityUtils.writeMyCnf(myCnf, config.getPassword(), target.sslCa(),
-                                        target.verifyServerCert());
-                                LogManager.debug("Sending graceful shutdown to '" + name + "' via mysqladmin on port "
-                                        + config.getPort());
-                                List<String> cmd = new ArrayList<>();
-                                cmd.add(mysqladmin.getAbsolutePath());
-                                cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
-                                cmd.addAll(target.transportArgs());
-                                cmd.add("-u");
-                                cmd.add("root");
-                                cmd.add("shutdown");
-                                ProcessBuilder pb = new ProcessBuilder(cmd);
-                                BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
-                                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
-                                Process p = pb.start();
-                                if (!p.waitFor(10, TimeUnit.SECONDS)) {
-                                    p.destroyForcibly();
-                                }
-                            } finally {
-                                Files.deleteIfExists(myCnf);
-                            }
+                        if (config.isRedisFamily()) {
+                            LogManager.debug("Sending graceful SHUTDOWN SAVE to " + config.displayEngine()
+                                    + " '" + name + "' on port " + config.getPort());
+                            RedisEngine.shutdown(name, config, tlsBundle, caPath);
                         } else {
-                            try {
-                                executeSqlSecurely(name, config, "SHUTDOWN;", "root", config.getPassword(), caPath);
-                            } catch (Exception ignored) {
+                            String osExt = BinaryManager.isWindows() ? ".exe" : "";
+                            File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
+                            if (!mysqladmin.exists()) {
+                                mysqladmin = new File(new File(binariesDir, "bin"), "mariadb-admin" + osExt);
+                            }
+                            if (mysqladmin.exists()) {
+                                ClientTarget target = resolveInternalClientTarget(name, config, caPath);
+                                Path myCnf = SecurityUtils.createSecureTempFile("myadmin_", ".cnf");
+                                try {
+                                    SecurityUtils.writeMyCnf(myCnf, config.getPassword(), target.sslCa(),
+                                            target.verifyServerCert());
+                                    LogManager.debug(
+                                            "Sending graceful shutdown to '" + name + "' via mysqladmin on port "
+                                                    + config.getPort());
+                                    List<String> cmd = new ArrayList<>();
+                                    cmd.add(mysqladmin.getAbsolutePath());
+                                    cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
+                                    cmd.addAll(target.transportArgs());
+                                    cmd.add("-u");
+                                    cmd.add("root");
+                                    cmd.add("shutdown");
+                                    ProcessBuilder pb = new ProcessBuilder(cmd);
+                                    BinaryManager.configureLibraryEnvironment(pb.environment(), binariesDir);
+                                    pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                                    pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                                    Process p = pb.start();
+                                    if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                                        p.destroyForcibly();
+                                    }
+                                } finally {
+                                    Files.deleteIfExists(myCnf);
+                                }
+                            } else {
+                                try {
+                                    executeSqlSecurely(name, config, "SHUTDOWN;", "root", config.getPassword(), caPath);
+                                } catch (Exception ignored) {
+                                }
                             }
                         }
                         proc.waitFor(10, TimeUnit.SECONDS);
@@ -1207,6 +1550,12 @@ public final class DatabaseManager {
                         try {
                             Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
                             Files.deleteIfExists(socketPath);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (config != null && config.isRedisFamily()) {
+                        try {
+                            Files.deleteIfExists(new File(new File(databasesDir, name), "redis.pid").toPath());
                         } catch (Exception ignored) {
                         }
                     }

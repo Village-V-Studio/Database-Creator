@@ -160,6 +160,7 @@ public class CreateDeleteTrashTest {
             try {
                 // 1. Create db123 with password mismatch first, then matching password, custom port, don't auto-start now
                 Queue<String> lineInputs = new ArrayDeque<>(List.of(
+                        "",          // Engine (default mariadb)
                         "127.0.0.1", // IP
                         "3306",      // Port conflict with 'example' -> should reprompt!
                         "3315",      // Valid port
@@ -260,7 +261,7 @@ public class CreateDeleteTrashTest {
 
                 // 5. External valid edit on disk must not hide config diff in currentConfig before reload
                 Files.writeString(cfgPath, savedValid + "\n[database.ext]\nport = 3390\n", StandardCharsets.UTF_8);
-                Queue<String> addAfterExtLines = new ArrayDeque<>(List.of("127.0.0.1", "3391", "root", "n", "n", "n", "n"));
+                Queue<String> addAfterExtLines = new ArrayDeque<>(List.of("", "127.0.0.1", "3391", "root", "n", "n", "n", "n"));
                 Queue<String> addAfterExtPw = new ArrayDeque<>(List.of("pw", "pw"));
                 console.processCommand("create db_after", new Manager.PromptIO() {
                     @Override
@@ -282,6 +283,7 @@ public class CreateDeleteTrashTest {
 
                 // 6. Interactive create with non-loopback IP + allowed-hosts + TLS 1.3 + mTLS + extra SAN, then tls status/init/rotate
                 Queue<String> tlsCreateLines = new ArrayDeque<>(List.of(
+                        "",
                         "10.0.0.2",
                         "10.0.0.1",
                         "3392",
@@ -332,6 +334,36 @@ public class CreateDeleteTrashTest {
                 if (!Files.isRegularFile(workDir.resolve("databases/tlsdb/certs/client-cert.pem"))) {
                     throw new AssertionError("Per-DB client cert was not created by --per-db-client");
                 }
+
+                // 6b. Interactive create for valkey (skips allowed-hosts prompt, defaults port 6379 & user default)
+                Queue<String> valkeyLines = new ArrayDeque<>(List.of(
+                        "valkey",
+                        "10.0.0.3",
+                        "",
+                        "",
+                        "n",
+                        "n",
+                        "n",
+                        "n"
+                ));
+                Queue<String> valkeyPw = new ArrayDeque<>(List.of("VkPass!2026", "VkPass!2026"));
+                console.processCommand("create cache_vk", new Manager.PromptIO() {
+                    @Override
+                    public String readLine(String prompt) {
+                        return valkeyLines.remove();
+                    }
+
+                    @Override
+                    public String readPassword(String prompt) {
+                        return valkeyPw.remove();
+                    }
+                });
+                DatabaseConfig vkCfg = configManager.getConfig().getDatabases().get("cache_vk");
+                if (vkCfg == null || !"valkey".equals(vkCfg.getEngine()) || vkCfg.getPort() != 6379
+                        || !"default".equals(vkCfg.getUsername())) {
+                    throw new AssertionError("valkey create config mismatch");
+                }
+                console.processCommand("status", createPrompt);
 
                 // 7. tls init preserves unreloaded disk edits; tls supports comma+space targets;
                 //    targeted reload preserves un-reloaded DB diffs; stopped auto-start DB stays stopped

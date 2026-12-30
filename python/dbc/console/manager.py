@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, List
 
-from dbc.config.manager import AppConfig, ConfigManager, DatabaseConfig
+from dbc.config.manager import AppConfig, ConfigManager, DatabaseConfig, normalize_engine
 from dbc.core.backup_manager import BackupManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
@@ -183,14 +183,28 @@ class ConsoleManager:
                     if action == "delete":
                         if "--force".startswith(word.lower()):
                             yield Completion("--force", start_position=-len(word))
+                    elif action == "create":
+                        for flag in ("--engine", "-e"):
+                            if flag.startswith(word.lower()):
+                                yield Completion(flag, start_position=-len(word))
                     elif action == "tls":
                         for sub in ("status", "init", "rotate"):
                             if sub.startswith(word.lower()):
                                 yield Completion(sub, start_position=-len(word))
                 elif len(words) >= 3:
                     action = words[0].lower()
-                    if action == "tls":
-                        word = "" if text.endswith(" ") else words[-1]
+                    prev = words[-1] if text.endswith(" ") else (words[-2] if len(words) >= 2 else "")
+                    word = "" if text.endswith(" ") else words[-1]
+                    if action == "create":
+                        if prev.lower() in ("--engine", "-e"):
+                            for eng in ("mariadb", "redis", "valkey"):
+                                if eng.startswith(word.lower()):
+                                    yield Completion(eng, start_position=-len(word))
+                        else:
+                            for flag in ("--engine", "-e"):
+                                if flag.startswith(word.lower()):
+                                    yield Completion(flag, start_position=-len(word))
+                    elif action == "tls":
                         for flag in ("--client", "--per-db-client"):
                             if flag.startswith(word.lower()):
                                 yield Completion(flag, start_position=-len(word))
@@ -228,7 +242,7 @@ class ConsoleManager:
 
         if line.lower() in ("help", "?"):
             print("Commands:")
-            print("  create [name]         - Create a new database interactively")
+            print("  create [name] [-e <engine>] - Create a new database interactively (mariadb/redis/valkey)")
             print("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)")
             print("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)")
             print("  enable [name1,name2]  - Start databases")
@@ -373,14 +387,17 @@ class ConsoleManager:
                                 print(f"Starting database: {name} (auto-start enabled)...")
                             self.db_manager.start_database(name, new_db_cfg)
         elif action == "status":
-            print("\n--------------------------------------------------------------------------------")
-            print(f"{'Name':<20} {'Status':<10} {'Port':<8} {'Auto-Backup':<13} {'TLS':<22}")
-            print("--------------------------------------------------------------------------------")
+            print("\n----------------------------------------------------------------------------------------")
+            print(f"{'Name':<20} {'Engine':<10} {'Status':<10} {'Port':<8} {'Auto-Backup':<13} {'TLS':<22}")
+            print("----------------------------------------------------------------------------------------")
             for name, db_cfg in config.databases.items():
                 state = "[RUNNING]" if self.db_manager.is_running(name) else "[STOPPED]"
                 tls_label = self._format_tls_label(db_cfg)
-                print(f"{name:<20} {state:<10} {db_cfg.port:<8} {str(db_cfg.auto_backup):<13} {tls_label:<22}")
-            print("--------------------------------------------------------------------------------")
+                print(
+                    f"{name:<20} {db_cfg.display_engine():<10} {state:<10} "
+                    f"{db_cfg.port:<8} {str(db_cfg.auto_backup):<13} {tls_label:<22}"
+                )
+            print("----------------------------------------------------------------------------------------")
             trash_count = self.trash_manager.count_trash_items()
             if trash_count > 0:
                 print(
@@ -393,8 +410,38 @@ class ConsoleManager:
         return True
 
     def _handle_create_command(self, args: list[str]) -> None:
-        if len(args) > 2:
-            print("Usage: create [name]")
+        cli_engine: str | None = None
+        positional: list[str] = []
+        idx = 1
+        while idx < len(args):
+            tok = args[idx].strip()
+            lower = tok.lower()
+            if lower in ("--engine", "-e"):
+                if idx + 1 >= len(args):
+                    print("Missing value for --engine. Usage: create [name] [--engine <mariadb|redis|valkey>]")
+                    return
+                try:
+                    cli_engine = normalize_engine(args[idx + 1])
+                except ValueError as e:
+                    print(str(e))
+                    return
+                idx += 2
+            elif lower.startswith("--engine="):
+                try:
+                    cli_engine = normalize_engine(tok.split("=", 1)[1])
+                except ValueError as e:
+                    print(str(e))
+                    return
+                idx += 1
+            elif lower.startswith("-"):
+                print(f"Unknown option '{tok}'. Usage: create [name] [--engine <mariadb|redis|valkey>]")
+                return
+            else:
+                positional.append(tok)
+                idx += 1
+
+        if len(positional) > 1:
+            print("Usage: create [name] [--engine <mariadb|redis|valkey>]")
             return
         config = self.config_manager.get_config()
         try:
@@ -405,8 +452,8 @@ class ConsoleManager:
             return
 
         try:
-            if len(args) == 2:
-                name = args[1].strip()
+            if len(positional) == 1:
+                name = positional[0]
                 if not self._validate_new_db_name(name, config, disk_config):
                     return
             else:
@@ -418,6 +465,25 @@ class ConsoleManager:
             if (Path("databases") / name).exists():
                 print(f"Note: Data directory 'databases/{name}' already exists on disk and will be reused.")
 
+            if cli_engine is not None:
+                engine = cli_engine
+            else:
+                while True:
+                    raw_engine = self._prompt_line(
+                        "Database engine (mariadb/redis/valkey) [mariadb]: "
+                    ).strip().lower()
+                    if raw_engine in ("", "1", "mariadb", "mysql"):
+                        engine = "mariadb"
+                        break
+                    if raw_engine in ("2", "redis"):
+                        engine = "redis"
+                        break
+                    if raw_engine in ("3", "valkey"):
+                        engine = "valkey"
+                        break
+                    print("Unsupported engine. Choose mariadb, redis, or valkey.")
+            is_redis = engine in ("redis", "valkey")
+
             while True:
                 raw_ip = self._prompt_line("IP address [127.0.0.1]: ").strip()
                 ip = raw_ip or "127.0.0.1"
@@ -427,7 +493,7 @@ class ConsoleManager:
                 print("Invalid IP address or hostname. Please try again.")
 
             allowed_hosts = ""
-            if not DatabaseManager._is_loopback_bind_address(normalized):
+            if not is_redis and not DatabaseManager._is_loopback_bind_address(normalized):
                 while True:
                     raw_allowed = self._prompt_line(
                         "Allowed client hosts (e.g. 10.0.0.1,192.168.1.%, leave empty for '%'): "
@@ -442,7 +508,7 @@ class ConsoleManager:
                     except ValueError as e:
                         print(str(e))
 
-            suggested_port = self._suggest_free_port(config, disk_config)
+            suggested_port = self._suggest_free_port(config, disk_config, engine=engine)
             connect_host = DatabaseManager.resolve_connect_host(ip)
             while True:
                 raw_port = self._prompt_line(f"Port [{suggested_port}]: ").strip()
@@ -469,12 +535,17 @@ class ConsoleManager:
                         continue
                 break
 
+            default_user = "default" if is_redis else "root"
+            user_re = r"[a-zA-Z0-9_.-]+" if is_redis else r"[a-zA-Z0-9_]+"
             while True:
-                raw_user = self._prompt_line("Username [root]: ").strip()
-                username = raw_user or "root"
-                if len(username) <= 80 and re.fullmatch(r"[a-zA-Z0-9_]+", username):
+                raw_user = self._prompt_line(f"Username [{default_user}]: ").strip()
+                username = raw_user or default_user
+                if len(username) <= 80 and re.fullmatch(user_re, username):
                     break
-                print("Username must be 1-80 alphanumeric characters or underscores.")
+                if is_redis:
+                    print("Username must be 1-80 alphanumeric characters, '_', '.', or '-'.")
+                else:
+                    print("Username must be 1-80 alphanumeric characters or underscores.")
 
             while True:
                 pw1 = self._prompt_password("Password: ")
@@ -532,11 +603,14 @@ class ConsoleManager:
             require_x509 = False
             ssl_san = ""
             if ssl_enabled:
-                raw_mtls = self._prompt_line(
-                    "Require client certificate / mTLS (REQUIRE X509)? (y/N): "
-                ).strip().lower()
+                mtls_prompt = (
+                    "Require client certificate / mTLS (tls-auth-clients yes)? (y/N): "
+                    if is_redis
+                    else "Require client certificate / mTLS (REQUIRE X509)? (y/N): "
+                )
+                raw_mtls = self._prompt_line(mtls_prompt).strip().lower()
                 require_x509 = raw_mtls in ("y", "yes")
-                if require_x509 and username.lower() == "root":
+                if not is_redis and require_x509 and username.lower() == "root":
                     print(
                         "[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
                         "for internal operations. Consider using a dedicated non-root username for strict mTLS."
@@ -556,6 +630,7 @@ class ConsoleManager:
                         print(f"Invalid SAN entry: {e}")
 
             new_db = DatabaseConfig(
+                engine=engine,
                 ip=ip,
                 port=port,
                 username=username,
@@ -590,7 +665,8 @@ class ConsoleManager:
 
             print(
                 f"Database '{name}' successfully added to config.toml! "
-                f"(IP: {ip}, Port: {port}, User: {username}, TLS: {self._format_tls_label(new_db)})"
+                f"(Engine: {new_db.display_engine()}, IP: {ip}, Port: {port}, "
+                f"User: {username}, TLS: {self._format_tls_label(new_db)})"
             )
             if generated_tls is not None and not generated_tls.custom_certs:
                 self._print_client_cert_paths(generated_tls)
@@ -895,11 +971,15 @@ class ConsoleManager:
         return True
 
     @staticmethod
-    def _suggest_free_port(config: AppConfig, disk_config: AppConfig | None = None) -> int:
+    def _suggest_free_port(
+        config: AppConfig,
+        disk_config: AppConfig | None = None,
+        engine: str = "mariadb",
+    ) -> int:
         used = {db.port for db in config.databases.values() if db is not None}
         if disk_config is not None:
             used.update(db.port for db in disk_config.databases.values() if db is not None)
-        port = 3306
+        port = 6379 if normalize_engine(engine) in ("redis", "valkey") else 3306
         while port in used and port < 65535:
             port += 1
         return port
@@ -936,7 +1016,8 @@ class ConsoleManager:
     @staticmethod
     def _is_db_config_changed(old_db: DatabaseConfig, new_db: DatabaseConfig) -> bool:
         return (
-            old_db.port != new_db.port
+            normalize_engine(old_db.engine) != normalize_engine(new_db.engine)
+            or old_db.port != new_db.port
             or old_db.username != new_db.username
             or old_db.password != new_db.password
             or old_db.ip != new_db.ip

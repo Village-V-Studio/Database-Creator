@@ -86,10 +86,12 @@ public class Manager {
 
                 @Override
                 public String readPassword(String prompt) {
+                    boolean isDumb = Terminal.TYPE_DUMB.equals(terminal.getType())
+                            || Terminal.TYPE_DUMB_COLOR.equals(terminal.getType());
                     LineReader wizardReader = LineReaderBuilder.builder().terminal(terminal).build();
                     LogManager.setLineReader(wizardReader);
                     try {
-                        return wizardReader.readLine(prompt, '*');
+                        return isDumb ? wizardReader.readLine(prompt) : wizardReader.readLine(prompt, '*');
                     } finally {
                         LogManager.setLineReader(lineReader);
                     }
@@ -180,7 +182,7 @@ public class Manager {
 
         if (line.equalsIgnoreCase("help") || line.equalsIgnoreCase("?")) {
             System.out.println("Commands:");
-            System.out.println("  create [name]         - Create a new database interactively");
+            System.out.println("  create [name] [-e <engine>] - Create a new database interactively (mariadb/redis/valkey)");
             System.out.println("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)");
             System.out.println("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)");
             System.out.println("  enable [name1,name2]  - Start databases");
@@ -370,18 +372,20 @@ public class Manager {
                 }
                 break;
             case "status":
-                System.out.println("\n--------------------------------------------------------------------------------");
-                System.out.printf("%-20s %-10s %-8s %-13s %-22s\n", "Name", "Status", "Port", "Auto-Backup", "TLS");
-                System.out.println("--------------------------------------------------------------------------------");
+                System.out.println("\n----------------------------------------------------------------------------------------");
+                System.out.printf("%-20s %-10s %-10s %-8s %-13s %-22s\n",
+                        "Name", "Engine", "Status", "Port", "Auto-Backup", "TLS");
+                System.out.println("----------------------------------------------------------------------------------------");
                 for (Map.Entry<String, DatabaseConfig> entry : config.getDatabases().entrySet()) {
                     String name = entry.getKey();
                     DatabaseConfig dbConfig = entry.getValue();
                     String state = dbManager.isRunning(name) ? "[RUNNING]" : "[STOPPED]";
                     String tlsLabel = formatTlsLabel(dbConfig);
-                    System.out.printf("%-20s %-10s %-8s %-13s %-22s\n", name, state, dbConfig.getPort(),
+                    System.out.printf("%-20s %-10s %-10s %-8s %-13s %-22s\n",
+                            name, dbConfig.displayEngine(), state, dbConfig.getPort(),
                             dbConfig.isAutoBackup(), tlsLabel);
                 }
-                System.out.println("--------------------------------------------------------------------------------");
+                System.out.println("----------------------------------------------------------------------------------------");
                 int trashCount = trashManager.countTrashItems();
                 if (trashCount > 0) {
                     System.out.println("Trash: " + trashCount + " deleted database(s) in 'trash/' (auto-deleted after "
@@ -396,8 +400,39 @@ public class Manager {
     }
 
     private void handleCreateCommand(String[] args, PromptIO promptIO) {
-        if (args.length > 2) {
-            System.out.println("Usage: create [name]");
+        String cliEngine = null;
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < args.length; i++) {
+            String tok = args[i].trim();
+            String lower = tok.toLowerCase(Locale.ROOT);
+            if (lower.equals("--engine") || lower.equals("-e")) {
+                if (i + 1 >= args.length) {
+                    System.out.println("Missing value for --engine. Usage: create [name] [--engine <mariadb|redis|valkey>]");
+                    return;
+                }
+                try {
+                    cliEngine = DatabaseConfig.normalizeEngine(args[i + 1]);
+                } catch (IllegalArgumentException e) {
+                    System.out.println(e.getMessage());
+                    return;
+                }
+                i++;
+            } else if (lower.startsWith("--engine=")) {
+                try {
+                    cliEngine = DatabaseConfig.normalizeEngine(tok.substring("--engine=".length()));
+                } catch (IllegalArgumentException e) {
+                    System.out.println(e.getMessage());
+                    return;
+                }
+            } else if (lower.startsWith("-")) {
+                System.out.println("Unknown option '" + tok + "'. Usage: create [name] [--engine <mariadb|redis|valkey>]");
+                return;
+            } else {
+                positional.add(tok);
+            }
+        }
+        if (positional.size() > 1) {
+            System.out.println("Usage: create [name] [--engine <mariadb|redis|valkey>]");
             return;
         }
         AppConfig config = configManager.getConfig();
@@ -411,8 +446,8 @@ public class Manager {
         }
         try {
             String name;
-            if (args.length == 2) {
-                name = args[1].trim();
+            if (positional.size() == 1) {
+                name = positional.get(0);
                 if (!validateNewDbName(name, config, diskConfig)) {
                     return;
                 }
@@ -430,6 +465,30 @@ public class Manager {
                         + "' already exists on disk and will be reused.");
             }
 
+            String engine;
+            if (cliEngine != null) {
+                engine = cliEngine;
+            } else {
+                while (true) {
+                    String rawEngine = promptIO
+                            .readLine("Database engine (mariadb/redis/valkey) [mariadb]: ")
+                            .trim().toLowerCase(Locale.ROOT);
+                    if (rawEngine.isEmpty() || rawEngine.equals("1")
+                            || rawEngine.equals("mariadb") || rawEngine.equals("mysql")) {
+                        engine = "mariadb";
+                        break;
+                    } else if (rawEngine.equals("2") || rawEngine.equals("redis")) {
+                        engine = "redis";
+                        break;
+                    } else if (rawEngine.equals("3") || rawEngine.equals("valkey")) {
+                        engine = "valkey";
+                        break;
+                    }
+                    System.out.println("Unsupported engine. Choose mariadb, redis, or valkey.");
+                }
+            }
+            boolean isRedis = "redis".equals(engine) || "valkey".equals(engine);
+
             String ip;
             String normalizedIp;
             while (true) {
@@ -443,7 +502,7 @@ public class Manager {
             }
 
             String allowedHosts = "";
-            if (!DatabaseManager.isLoopbackBindAddress(normalizedIp)) {
+            if (!isRedis && !DatabaseManager.isLoopbackBindAddress(normalizedIp)) {
                 while (true) {
                     String rawAllowed = promptIO
                             .readLine("Allowed client hosts (e.g. 10.0.0.1,192.168.1.%, leave empty for '%'): ")
@@ -462,7 +521,7 @@ public class Manager {
                 }
             }
 
-            int suggestedPort = suggestFreePort(config, diskConfig);
+            int suggestedPort = suggestFreePort(config, diskConfig, engine);
             String connectHost = DatabaseManager.resolveConnectHost(ip);
             int port;
             while (true) {
@@ -499,14 +558,20 @@ public class Manager {
                 break;
             }
 
+            String defaultUser = isRedis ? "default" : "root";
+            String userRegex = isRedis ? "^[a-zA-Z0-9_.-]+$" : "^[a-zA-Z0-9_]+$";
             String username;
             while (true) {
-                String rawUser = promptIO.readLine("Username [root]: ").trim();
-                username = rawUser.isEmpty() ? "root" : rawUser;
-                if (username.length() <= 80 && username.matches("^[a-zA-Z0-9_]+$")) {
+                String rawUser = promptIO.readLine("Username [" + defaultUser + "]: ").trim();
+                username = rawUser.isEmpty() ? defaultUser : rawUser;
+                if (username.length() <= 80 && username.matches(userRegex)) {
                     break;
                 }
-                System.out.println("Username must be 1-80 alphanumeric characters or underscores.");
+                if (isRedis) {
+                    System.out.println("Username must be 1-80 alphanumeric characters, '_', '.', or '-'.");
+                } else {
+                    System.out.println("Username must be 1-80 alphanumeric characters or underscores.");
+                }
             }
 
             char[] password;
@@ -577,11 +642,12 @@ public class Manager {
             boolean requireX509 = false;
             String sslSan = "";
             if (sslEnabled) {
-                String rawMtls = promptIO
-                        .readLine("Require client certificate / mTLS (REQUIRE X509)? (y/N): ")
-                        .trim().toLowerCase(Locale.ROOT);
+                String mtlsPrompt = isRedis
+                        ? "Require client certificate / mTLS (tls-auth-clients yes)? (y/N): "
+                        : "Require client certificate / mTLS (REQUIRE X509)? (y/N): ";
+                String rawMtls = promptIO.readLine(mtlsPrompt).trim().toLowerCase(Locale.ROOT);
                 requireX509 = rawMtls.equals("y") || rawMtls.equals("yes");
-                if (requireX509 && username.equalsIgnoreCase("root")) {
+                if (!isRedis && requireX509 && username.equalsIgnoreCase("root")) {
                     System.out.println("[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
                             + "for internal operations. Consider using a dedicated non-root username for strict mTLS.");
                 }
@@ -604,6 +670,7 @@ public class Manager {
             }
 
             DatabaseConfig newDb = new DatabaseConfig();
+            newDb.setEngine(engine);
             newDb.setIp(ip);
             newDb.setPort(port);
             newDb.setUsername(username);
@@ -641,7 +708,8 @@ public class Manager {
                 return;
             }
 
-            System.out.println("Database '" + name + "' successfully added to config.toml! (IP: " + ip + ", Port: "
+            System.out.println("Database '" + name + "' successfully added to config.toml! (Engine: "
+                    + newDb.displayEngine() + ", IP: " + ip + ", Port: "
                     + port + ", User: " + username + ", TLS: " + formatTlsLabel(newDb) + ")");
             if (generatedTls != null && !generatedTls.customCerts()) {
                 printClientCertPaths(generatedTls);
@@ -1004,7 +1072,7 @@ public class Manager {
         return true;
     }
 
-    private static int suggestFreePort(AppConfig config, AppConfig diskConfig) {
+    private static int suggestFreePort(AppConfig config, AppConfig diskConfig, String engine) {
         Set<Integer> used = new java.util.HashSet<>();
         for (DatabaseConfig db : config.getDatabases().values()) {
             if (db != null) {
@@ -1018,7 +1086,8 @@ public class Manager {
                 }
             }
         }
-        int port = 3306;
+        String norm = DatabaseConfig.normalizeEngine(engine);
+        int port = ("redis".equals(norm) || "valkey".equals(norm)) ? 6379 : 3306;
         while (used.contains(port) && port < 65535) {
             port++;
         }
@@ -1069,6 +1138,8 @@ public class Manager {
     }
 
     private boolean isDbConfigChanged(DatabaseConfig oldDb, DatabaseConfig newDb) {
+        if (!Objects.equals(oldDb.getEngine(), newDb.getEngine()))
+            return true;
         if (oldDb.getPort() != newDb.getPort())
             return true;
         if (!Objects.equals(oldDb.getUsername(), newDb.getUsername()))
@@ -1134,6 +1205,12 @@ public class Manager {
                 String action = line.words().get(0).toLowerCase(Locale.ROOT);
                 if (action.equals("delete") && "--force".startsWith(word.toLowerCase(Locale.ROOT))) {
                     candidates.add(new Candidate("--force"));
+                } else if (action.equals("create")) {
+                    for (String flag : new String[] { "--engine", "-e" }) {
+                        if (flag.startsWith(word.toLowerCase(Locale.ROOT))) {
+                            candidates.add(new Candidate(flag));
+                        }
+                    }
                 } else if (action.equals("tls")) {
                     for (String sub : new String[] { "status", "init", "rotate" }) {
                         if (sub.startsWith(word.toLowerCase(Locale.ROOT))) {
@@ -1143,7 +1220,22 @@ public class Manager {
                 }
             } else if (index >= 3) {
                 String action = line.words().get(0).toLowerCase(Locale.ROOT);
-                if (action.equals("tls")) {
+                if (action.equals("create")) {
+                    String prev = line.words().get(index - 1).toLowerCase(Locale.ROOT);
+                    if (prev.equals("--engine") || prev.equals("-e")) {
+                        for (String eng : new String[] { "mariadb", "redis", "valkey" }) {
+                            if (eng.startsWith(word.toLowerCase(Locale.ROOT))) {
+                                candidates.add(new Candidate(eng));
+                            }
+                        }
+                    } else {
+                        for (String flag : new String[] { "--engine", "-e" }) {
+                            if (flag.startsWith(word.toLowerCase(Locale.ROOT))) {
+                                candidates.add(new Candidate(flag));
+                            }
+                        }
+                    }
+                } else if (action.equals("tls")) {
                     for (String flag : new String[] { "--client", "--per-db-client" }) {
                         if (flag.startsWith(word.toLowerCase(Locale.ROOT))) {
                             candidates.add(new Candidate(flag));

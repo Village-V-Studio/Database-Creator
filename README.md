@@ -1,9 +1,9 @@
 # DBC - Database Creator
 
-**DBC** (Database Creator) is a lightweight, cross-platform MySQL (MariaDB) database manager designed for developers, system administrators, and microservice architectures.
+**DBC** (Database Creator) is a lightweight, cross-platform multi-engine database manager (**MariaDB / MySQL**, **Redis**, and **Valkey**) designed for developers, system administrators, and microservice architectures.
 
-DBC runs isolated databases without requiring a central MySQL daemon installation and is available in two synchronized distributions:
-- **☕ Java Edition (`DBC.jar`)**: Bundled with embedded MariaDB engine binaries. Requires **Java 17+**.
+DBC runs isolated database instances without requiring a central daemon installation and is available in two synchronized distributions:
+- **☕ Java Edition (`DBC.jar`)**: Bundled with embedded MariaDB engine binaries and automatic portable Redis / system Valkey support. Requires **Java 17+**.
 - **🐍 Python Edition (`DBC.pyz`)**: Universal single-file cross-platform ZipApp. Requires **Python 3.10+**.
 
 ---
@@ -13,6 +13,7 @@ DBC runs isolated databases without requiring a central MySQL daemon installatio
 Setting up isolated databases for multiple applications or microservices typically requires installing a heavy MySQL server, managing system services, creating users manually, and writing bash scripts for backups.
 
 **DBC solves all of this:**
+- **Multi-Engine Per Database:** Pick `engine = "mariadb" | "redis" | "valkey"` individually for each `[database.<name>]` entry (defaults to `"mariadb"` when omitted for full backward compatibility).
 - **Zero Complex Setup:** Run isolated databases out of the box on **Windows, Linux (x86_64 & ARM64), and macOS**.
 - **Process Isolation:** Each database runs as an independent, isolated process on its own port. If one instance encounters issues, other databases remain unaffected.
 - **Self-Healing Watchdog:** An internal watchdog monitors database responsiveness every 30 seconds and automatically recovers failed processes.
@@ -48,9 +49,10 @@ password = "server_password"
 remote-folder = "/backups"
 
 [database.example]
+engine = "mariadb" # Options: "mariadb" (default, alias "mysql"), "redis", "valkey"
 ip = "127.0.0.1"
-port = 3306
-username = "root"
+port = 3306 # Defaults to 3306 for MariaDB, 6379 for Redis/Valkey
+username = "root" # Defaults to "root" for MariaDB, "default" for Redis/Valkey
 password = "strong_password"
 auto-start = false
 auto-backup = false
@@ -60,12 +62,19 @@ allowed-hosts = "" # Optional comma-separated MariaDB client hosts (e.g. "10.0.0
 ssl = false # Enable TLS encryption for this database
 tls-version = "TLSv1.3" # Supports "TLSv1.3" or "TLSv1.2,TLSv1.3"
 require-secure-transport = true # Reject plaintext TCP when ssl = true
-require-x509 = false # mTLS: enforce REQUIRE X509 on non-root username
+require-x509 = false # mTLS: enforce REQUIRE X509 (MariaDB) or tls-auth-clients yes (Redis/Valkey)
 ssl-san = "" # Extra SANs, e.g. "IP:203.0.113.10,DNS:db.example.com"
 ssl-ca = "" # Optional custom CA PEM path (empty = auto certs/ca.pem)
 ssl-cert = "" # Optional custom server cert PEM path
 ssl-key = "" # Optional custom server key PEM path
 ```
+
+### ⚡ Redis / Valkey Support
+Each `[database.<name>]` can independently use `engine = "redis"` or `engine = "valkey"`:
+- **Authentication:** On Redis/Valkey 6+, passwords are stored in `redis.conf` as **SHA-256 ACL hashes** (`#<sha256>`, never plaintext) with `user default off` when using a dedicated username. On Redis 5.x (portable Windows bundle), DBC falls back to `requirepass`.
+- **Backups:** Running `backup` triggers an authenticated RESP `SAVE` snapshot and archives `dump.rdb` into the standard **AES-256 encrypted `.zip`** format with local rotation and Google Drive / SFTP uploads.
+- **TLS 1.3 & mTLS:** Works out of the box on **Linux & macOS** (both portable Redis 6.2 and system Valkey/Redis). On **Windows**, the portable Redis 5.0 binary is built without TLS, so `ssl = true` requires a TLS-capable Redis 6+ or Valkey binary.
+- **Safety:** DBC refuses to start a Redis/Valkey database over an existing MariaDB `mysql/` directory (and vice versa).
 
 ### 🔐 TLS 1.3 & Mutual TLS (mTLS) Certificate Layout
 When `ssl = true` with empty custom PEM paths, DBC automatically creates and manages certificates with strict `0700`/`0600` (or Windows ACL) permissions using the `openssl` CLI:
@@ -80,7 +89,7 @@ When `ssl = true` with empty custom PEM paths, DBC automatically creates and man
 ## 🚀 Interactive Commands
 
 Control running databases via the built-in CLI shell:
-- `create [name]` — Interactively create a new database (prompts for IP, port, username, confirmed password, auto-start/backup, optional TLS 1.3 & mTLS) and add it to `config.toml`.
+- `create [name] [--engine <mariadb|redis|valkey>]` — Interactively create a new database (prompts for engine, IP, port, username, confirmed password, auto-start/backup, optional TLS 1.3 & mTLS) and add it to `config.toml`.
 - `delete <name> [--force]` — Stop and remove a database from `config.toml`, moving its data to `trash/` for 7 days (auto-deleted after 7 days) or permanently deleting immediately with `--force` (`-f`).
 - `tls <name|all> <status|init|rotate> [--client] [--per-db-client]` — Inspect TLS/mTLS status and cert expiry/SANs (`status`), generate certs and enable `ssl = true` (`init`), or rotate leaf server certificates while keeping the shared Root CA intact (`rotate`; add `--client` to rotate the shared client cert or `--per-db-client` to issue a dedicated per-DB client cert).
 - `enable [name1,name2]` — Start one or multiple databases (separated by commas).

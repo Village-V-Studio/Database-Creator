@@ -14,6 +14,23 @@ else:
 
 from dbc.core.security import secure_path
 
+SUPPORTED_ENGINES = ("mariadb", "redis", "valkey")
+
+
+def normalize_engine(raw: str | None) -> str:
+    if raw is None:
+        return "mariadb"
+    norm = str(raw).strip().lower()
+    if not norm:
+        return "mariadb"
+    if norm == "mysql":
+        return "mariadb"
+    if norm in SUPPORTED_ENGINES:
+        return norm
+    raise ValueError(
+        f"Unsupported database engine {raw!r}. Supported: {', '.join(SUPPORTED_ENGINES)}"
+    )
+
 
 @dataclass
 class GoogleDriveConfig:
@@ -33,28 +50,86 @@ class ServerConfig:
     remote_folder: str = "/backups"
 
 
-@dataclass
+@dataclass(init=False)
 class DatabaseConfig:
-    ip: str = "127.0.0.1"
-    port: int = 3306
-    username: str = "root"
-    password: str = "password"
-    auto_start: bool = False
-    auto_backup: bool = False
-    backup_interval: int = 24
-    max_local_backups: int = 7
-    allowed_hosts: str = ""
-    ssl: bool = False
-    tls_version: str = "TLSv1.3"
-    require_secure_transport: bool = True
-    require_x509: bool = False
-    ssl_san: str = ""
-    ssl_ca: str = ""
-    ssl_cert: str = ""
-    ssl_key: str = ""
+    engine: str
+    ip: str
+    port: int
+    username: str
+    password: str
+    auto_start: bool
+    auto_backup: bool
+    backup_interval: int
+    max_local_backups: int
+    allowed_hosts: str
+    ssl: bool
+    tls_version: str
+    require_secure_transport: bool
+    require_x509: bool
+    ssl_san: str
+    ssl_ca: str
+    ssl_cert: str
+    ssl_key: str
+
+    def __init__(
+        self,
+        engine: str = "mariadb",
+        ip: str = "127.0.0.1",
+        port: int | None = None,
+        username: str | None = None,
+        password: str = "password",
+        auto_start: bool = False,
+        auto_backup: bool = False,
+        backup_interval: int = 24,
+        max_local_backups: int = 7,
+        allowed_hosts: str = "",
+        ssl: bool = False,
+        tls_version: str = "TLSv1.3",
+        require_secure_transport: bool = True,
+        require_x509: bool = False,
+        ssl_san: str = "",
+        ssl_ca: str = "",
+        ssl_cert: str = "",
+        ssl_key: str = "",
+    ) -> None:
+        is_redis = isinstance(engine, str) and engine.strip().lower() in ("redis", "valkey")
+        self.engine = engine
+        self.ip = ip
+        self.port = (6379 if is_redis else 3306) if port is None else port
+        self.username = (
+            ("default" if is_redis else "root")
+            if (username is None or not str(username).strip())
+            else username
+        )
+        self.password = password
+        self.auto_start = auto_start
+        self.auto_backup = auto_backup
+        self.backup_interval = backup_interval
+        self.max_local_backups = max_local_backups
+        self.allowed_hosts = allowed_hosts
+        self.ssl = ssl
+        self.tls_version = tls_version
+        self.require_secure_transport = require_secure_transport
+        self.require_x509 = require_x509
+        self.ssl_san = ssl_san
+        self.ssl_ca = ssl_ca
+        self.ssl_cert = ssl_cert
+        self.ssl_key = ssl_key
+
+    def is_redis_family(self) -> bool:
+        return normalize_engine(self.engine) in ("redis", "valkey")
+
+    def display_engine(self) -> str:
+        norm = normalize_engine(self.engine)
+        if norm == "redis":
+            return "Redis"
+        if norm == "valkey":
+            return "Valkey"
+        return "MariaDB"
 
     def copy(self) -> "DatabaseConfig":
         return DatabaseConfig(
+            engine=self.engine,
             ip=self.ip,
             port=self.port,
             username=self.username,
@@ -108,6 +183,7 @@ client-secret = ""
 drive-folder = "DBC_Backups/"
 
 [database.example]
+engine = "mariadb"
 ip = "127.0.0.1"
 port = 3306
 username = "root"
@@ -169,8 +245,10 @@ def _escape_toml_basic_string(value: str) -> str:
 
 
 def format_database_toml(name: str, db: DatabaseConfig) -> str:
+    engine = normalize_engine(db.engine)
     return (
         f"[database.{name}]\n"
+        f'engine = "{_escape_toml_basic_string(engine)}"\n'
         f'ip = "{_escape_toml_basic_string(db.ip)}"\n'
         f"port = {db.port}\n"
         f'username = "{_escape_toml_basic_string(db.username)}"\n'
@@ -192,9 +270,11 @@ def format_database_toml(name: str, db: DatabaseConfig) -> str:
 
 
 def format_database_archive_toml(name: str, db: DatabaseConfig) -> str:
+    engine = normalize_engine(db.engine)
     return (
         "# Password omitted for security\n"
         f"[database.{name}]\n"
+        f'engine = "{_escape_toml_basic_string(engine)}"\n'
         f'ip = "{_escape_toml_basic_string(db.ip)}"\n'
         f"port = {db.port}\n"
         f'username = "{_escape_toml_basic_string(db.username)}"\n'
@@ -472,14 +552,27 @@ class ConfigManager:
         databases: Dict[str, DatabaseConfig] = {}
         for db_name, db_val in dbs_raw.items():
             if isinstance(db_val, dict):
-                db_port = int(db_val.get("port", 3306))
+                raw_engine = db_val.get("engine")
+                if raw_engine is None:
+                    raw_engine = db_val.get("type")
+                engine = normalize_engine(raw_engine)
+                is_redis = engine in ("redis", "valkey")
+                default_port = 6379 if is_redis else 3306
+                default_username = "default" if is_redis else "root"
+                raw_port = db_val.get("port")
+                db_port = int(raw_port) if raw_port is not None else default_port
                 if not (1 <= db_port <= 65535):
-                    db_port = 3306
+                    db_port = default_port
+                raw_username = db_val.get("username")
+                db_username = str(raw_username).strip() if raw_username is not None else ""
+                if not db_username:
+                    db_username = default_username
                 db_interval = max(1, int(db_val.get("backup-interval", 24)))
                 databases[db_name] = DatabaseConfig(
+                    engine=engine,
                     ip=str(db_val.get("ip", "127.0.0.1")).strip() or "127.0.0.1",
                     port=db_port,
-                    username=str(db_val.get("username", "root")).strip() or "root",
+                    username=db_username,
                     password=str(db_val.get("password", "password")),
                     auto_start=_parse_bool(db_val.get("auto-start"), False),
                     auto_backup=_parse_bool(db_val.get("auto-backup"), False),

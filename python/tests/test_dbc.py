@@ -177,6 +177,22 @@ class TestDBC(unittest.TestCase):
         self.assertIn("IDENTIFIED BY 'SecretClear''Pass99!' REQUIRE NONE;", sql_text)
         self.assertNotIn("IDENTIFIED VIA mysql_native_password", sql_text)
 
+        sql_rotated = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "127.0.0.1", previous_user="old_app_u"
+        )
+        self.assertIn("DELETE FROM mysql.global_priv WHERE User='old_app_u';", sql_rotated)
+        self.assertIn("DELETE FROM mysql.db WHERE User='old_app_u';", sql_rotated)
+
+        sql_same = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "127.0.0.1", previous_user="app_u"
+        )
+        self.assertNotIn("DELETE FROM mysql.global_priv WHERE User='app_u';", sql_same)
+
+        sql_from_root = DatabaseManager._build_bootstrap_sql(
+            "mydb", "app_u", "pw", "127.0.0.1", previous_user="root"
+        )
+        self.assertNotIn("DELETE FROM mysql.global_priv WHERE User='root';", sql_from_root)
+
     def test_zip_slip_and_sha256_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -327,7 +343,7 @@ class TestDBC(unittest.TestCase):
                     dummy_db,
                     no_backup,
                     tm,
-                    prompt_fn=_prompt_feeder(["127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n", "n"]),
+                    prompt_fn=_prompt_feeder(["", "127.0.0.1", "3306", "3315", "app_u", "n", "y", "12", "5", "n", "n"]),
                     password_fn=_prompt_feeder(["PassA", "PassB", 'My"Sec\\1', 'My"Sec\\1']),
                 )
                 try:
@@ -376,7 +392,7 @@ class TestDBC(unittest.TestCase):
 
                     # 5. External valid edit on disk does not leak unreloaded DBs into current_config before reload
                     cfg_file.write_text(valid_text + "\n[database.ext]\nport = 3390\n", encoding="utf-8")
-                    console._custom_prompt_fn = _prompt_feeder(["127.0.0.1", "3391", "root", "n", "n", "n", "n"])
+                    console._custom_prompt_fn = _prompt_feeder(["", "127.0.0.1", "3391", "root", "n", "n", "n", "n"])
                     console._custom_password_fn = _prompt_feeder(["pw", "pw"])
                     console._process_command("create db_after")
                     self.assertIn("db_after", cm.get_config().databases)
@@ -385,6 +401,7 @@ class TestDBC(unittest.TestCase):
                     # 6. Interactive create with non-loopback IP + allowed-hosts + TLS 1.3 + mTLS + extra SAN, then tls status/init/rotate
                     dummy_db.tls_manager = TlsManager(Path(tmp) / "certs", Path(tmp) / "databases")
                     console._custom_prompt_fn = _prompt_feeder([
+                        "",
                         "10.0.0.2",
                         "10.0.0.1",
                         "3392",
@@ -415,6 +432,16 @@ class TestDBC(unittest.TestCase):
                     console._process_command("tls tlsdb rotate --per-db-client")
                     self.assertEqual(ca_before, (Path(tmp) / "certs" / "ca.pem").read_text(encoding="utf-8"))
                     self.assertTrue((Path(tmp) / "databases" / "tlsdb" / "certs" / "client-cert.pem").is_file())
+
+                    # 6b. Interactive create for valkey (skips allowed-hosts, defaults port 6379 & user default)
+                    console._custom_prompt_fn = _prompt_feeder(["valkey", "10.0.0.3", "", "", "n", "n", "n", "n"])
+                    console._custom_password_fn = _prompt_feeder(["VkPass!2026", "VkPass!2026"])
+                    console._process_command("create cache_vk")
+                    vk_cfg = cm.get_config().databases["cache_vk"]
+                    self.assertEqual("valkey", vk_cfg.engine)
+                    self.assertEqual(6379, vk_cfg.port)
+                    self.assertEqual("default", vk_cfg.username)
+                    console._process_command("status")
                 finally:
                     console.manual_backup_executor.shutdown(wait=False, cancel_futures=True)
             finally:
@@ -1023,6 +1050,236 @@ class TestDBC(unittest.TestCase):
             ds.writelines(["line1\n", "line2\n"])
             self.assertEqual("line1\nline2\n", sink.getvalue())
             self.assertEqual(sink.errors, ds.errors)
+
+    def test_multi_engine_config_parsing_and_redis_conf(self):
+        from dbc.config.manager import normalize_engine
+        from dbc.core.redis_engine import RedisEngine
+        from dbc.core.tls_manager import TlsBundle
+
+        self.assertEqual("mariadb", normalize_engine(None))
+        self.assertEqual("mariadb", normalize_engine(""))
+        self.assertEqual("mariadb", normalize_engine("mysql"))
+        self.assertEqual("redis", normalize_engine("REDIS"))
+        self.assertEqual("valkey", normalize_engine("Valkey"))
+        with self.assertRaises(ValueError):
+            normalize_engine("sqlite")
+
+        toml_text = (
+            '[database.legacy]\n'
+            'ip = "127.0.0.1"\n\n'
+            '[database.mysql_alias]\n'
+            'engine = "mysql"\n\n'
+            '[database.cache_alias]\n'
+            'type = "redis"\n\n'
+            '[database.vk]\n'
+            'engine = "valkey"\n'
+            'port = 6385\n'
+            'username = "vk_user"\n'
+        )
+        parsed = ConfigManager._parse_raw_toml(toml_text)
+        self.assertEqual("mariadb", parsed.databases["legacy"].engine)
+        self.assertEqual(3306, parsed.databases["legacy"].port)
+        self.assertEqual("root", parsed.databases["legacy"].username)
+        self.assertEqual("mariadb", parsed.databases["mysql_alias"].engine)
+        self.assertEqual("redis", parsed.databases["cache_alias"].engine)
+        self.assertEqual(6379, parsed.databases["cache_alias"].port)
+        self.assertEqual("default", parsed.databases["cache_alias"].username)
+        self.assertEqual("valkey", parsed.databases["vk"].engine)
+        self.assertEqual(6385, parsed.databases["vk"].port)
+        self.assertEqual("vk_user", parsed.databases["vk"].username)
+
+        with self.assertRaises(ValueError):
+            ConfigManager._parse_raw_toml('[database.bad]\nengine = "unknown_db"\n')
+
+        r_default = DatabaseConfig(engine="redis")
+        self.assertEqual(6379, r_default.port)
+        self.assertEqual("default", r_default.username)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            secret_pw = 'My"Weird\\Pass!2026'
+            expected_hash = hashlib.sha256(secret_pw.encode("utf-8")).hexdigest()
+            conf_path = tp / "redis.conf"
+            cfg = DatabaseConfig(
+                engine="redis",
+                ip="127.0.0.1",
+                port=6399,
+                username="app_cache",
+                password=secret_pw,
+                ssl=True,
+                tls_version="TLSv1.2,TLSv1.3",
+                require_x509=True,
+            )
+            bundle = TlsBundle(
+                ca_path=tp / "ca.pem",
+                server_cert_path=tp / "srv.pem",
+                server_key_path=tp / "srv.key",
+                client_cert_path=tp / "cli.pem",
+                client_key_path=tp / "cli.key",
+                tls_version="TLSv1.2,TLSv1.3",
+                custom_certs=False,
+            )
+            RedisEngine.write_redis_conf(conf_path, tp / "data", cfg, None, bundle, major_version=6)
+            text = conf_path.read_text(encoding="utf-8")
+            self.assertNotIn(secret_pw, text)
+            self.assertIn(f"user app_cache on #{expected_hash} ~* +@all", text)
+            self.assertIn("user default off resetpass", text)
+            self.assertIn("port 0", text)
+            self.assertIn("tls-port 6399", text)
+            self.assertIn('tls-protocols "TLSv1.2 TLSv1.3"', text)
+            self.assertIn("tls-auth-clients yes", text)
+            if os.name != "nt":
+                self.assertEqual(0o600, conf_path.stat().st_mode & 0o777)
+
+            root_cfg = DatabaseConfig(engine="redis", port=6400, username="root", password=secret_pw)
+            root_conf = tp / "redis_root.conf"
+            RedisEngine.write_redis_conf(root_conf, tp / "data", root_cfg, None, None, major_version=6)
+            root_text = root_conf.read_text(encoding="utf-8")
+            self.assertIn("user default off resetpass", root_text)
+            self.assertIn(f"user root on #{expected_hash} ~* +@all", root_text)
+
+    def test_engine_mix_directory_guard(self):
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            dm = None
+            try:
+                os.chdir(tp)
+                app_cfg = AppConfig()
+                app_cfg.databases["r_only"] = DatabaseConfig(engine="redis", port=16379)
+                dm = DatabaseManager(app_cfg)
+
+                maria_dir = tp / "databases" / "maria_data" / "mysql"
+                maria_dir.mkdir(parents=True)
+                self.assertFalse(dm.start_database("maria_data", DatabaseConfig(engine="redis", port=16380)))
+
+                redis_dir = tp / "databases" / "redis_data"
+                redis_dir.mkdir(parents=True)
+                (redis_dir / "dump.rdb").write_bytes(b"REDIS0009")
+                self.assertFalse(dm.start_database("redis_data", DatabaseConfig(engine="mariadb", port=13380)))
+            finally:
+                if dm is not None:
+                    dm.stop_all()
+                os.chdir(orig_cwd)
+
+    def test_end_to_end_redis_auth_backup_and_rotation(self):
+        import socket
+        from dbc.core.redis_engine import RedisEngine
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            bin_dir = tp / "redis_binaries"
+            if not RedisEngine.ensure_binaries(bin_dir, require_tls=False):
+                self.skipTest("Redis/Valkey binary unavailable (offline or unsupported platform)")
+
+            with socket.socket() as ss:
+                ss.bind(("127.0.0.1", 0))
+                free_port = ss.getsockname()[1]
+
+            dm = None
+            try:
+                os.chdir(tp)
+                pw1 = 'Red"is\\Pass!2026'
+                pw2 = "RotatedRedis#2027"
+                app_cfg = AppConfig(password="AesRedisBackup!2026")
+                app_cfg.databases["cache"] = DatabaseConfig(
+                    engine="redis",
+                    ip="127.0.0.1",
+                    port=free_port,
+                    username="app_cache",
+                    password=pw1,
+                )
+                dm = DatabaseManager(app_cfg)
+                dm.redis_binaries_dir = bin_dir
+                bm = BackupManager(dm)
+                db_cfg = app_cfg.databases["cache"]
+                self.assertTrue(dm.start_database("cache", db_cfg))
+
+                # Unauthenticated PING rejected with -NOAUTH
+                kind_noauth, val_noauth = RedisEngine.send_command(
+                    "", db_cfg, "PING", authenticate=False
+                )
+                self.assertEqual("-", kind_noauth)
+                self.assertIn("NOAUTH", str(val_noauth).upper())
+
+                # Wrong password rejected with -WRONGPASS
+                wrong_cfg = db_cfg.copy()
+                wrong_cfg.password = "WrongPassword!"
+                with self.assertRaises(RuntimeError) as ctx:
+                    RedisEngine.send_command("", wrong_cfg, "PING", authenticate=True)
+                self.assertIn("WRONGPASS", str(ctx.exception).upper())
+
+                # Right auth SET/GET
+                self.assertEqual(("+", "OK"), RedisEngine.send_command("", db_cfg, "SET", "dbc_key", "hello_val"))
+                self.assertEqual(("$", "hello_val"), RedisEngine.send_command("", db_cfg, "GET", "dbc_key"))
+
+                # AES-256 encrypted RDB backup
+                with patch("dbc.core.backup_manager.pyzipper", None):
+                    self.assertTrue(bm.run_backup("cache", db_cfg, app_cfg, True))
+                zips = list(bm.backups_dir.glob("cache_*.zip"))
+                self.assertEqual(1, len(zips))
+                rdb_bytes = _decrypt_winzip_aes256_zip(zips[0], "AesRedisBackup!2026")
+                self.assertTrue(rdb_bytes.startswith(b"REDIS"))
+
+                # Stop, rotate password, restart, verify old rejected, new works, data persisted
+                dm.stop_database("cache")
+                self.assertFalse(dm.is_running("cache"))
+                rotated_cfg = db_cfg.copy()
+                rotated_cfg.password = pw2
+                self.assertTrue(dm.start_database("cache", rotated_cfg))
+
+                with self.assertRaises(RuntimeError):
+                    RedisEngine.send_command("", db_cfg, "PING", authenticate=True)
+                self.assertEqual(("$", "hello_val"), RedisEngine.send_command("", rotated_cfg, "GET", "dbc_key"))
+                dm.stop_database("cache")
+
+                # Live TLS 1.3 + mTLS test when the resolved binary supports TLS
+                server_exe = RedisEngine.find_server_exe(bin_dir, "redis")
+                caps = RedisEngine.detect_server_capabilities(server_exe, bin_dir)
+                if not BinaryManager.is_windows() and caps.supports_tls:
+                    tls_cfg = DatabaseConfig(
+                        engine="redis",
+                        ip="127.0.0.1",
+                        port=free_port,
+                        username="tls_cache",
+                        password="RedisMtlsPass!2026",
+                        ssl=True,
+                        tls_version="TLSv1.3",
+                        require_x509=True,
+                    )
+                    self.assertTrue(dm.start_database("cache_tls", tls_cfg))
+                    tls_bundle = dm.get_active_tls_bundle("cache_tls")
+                    assert tls_bundle is not None
+
+                    # TLS without client cert must be rejected over TCP
+                    no_cert_bundle = type(tls_bundle)(
+                        tls_bundle.ca_path,
+                        tls_bundle.server_cert_path,
+                        tls_bundle.server_key_path,
+                        None,
+                        None,
+                        "TLSv1.3",
+                        False,
+                    )
+                    self.assertFalse(RedisEngine.ping("", tls_cfg, tls_bundle=no_cert_bundle))
+
+                    # mTLS with client cert succeeds over TCP
+                    self.assertEqual(
+                        ("+", "OK"),
+                        RedisEngine.send_command("", tls_cfg, "SET", "tls_k", "tls_v", tls_bundle=tls_bundle),
+                    )
+                    self.assertEqual(
+                        ("$", "tls_v"),
+                        RedisEngine.send_command("", tls_cfg, "GET", "tls_k", tls_bundle=tls_bundle),
+                    )
+                    self.assertTrue(bm.run_backup("cache_tls", tls_cfg, app_cfg, True))
+                    dm.stop_database("cache_tls")
+                    self.assertFalse(dm.is_running("cache_tls"))
+            finally:
+                if dm is not None:
+                    dm.stop_all()
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

@@ -16,13 +16,14 @@ from typing import Any, Dict
 from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.log_manager import LogManager
+from dbc.core.redis_engine import RedisEngine
 from dbc.core.security import (
     escape_sql_literal,
     mariadb_client_auth,
     resolve_unix_socket_path,
     secure_path,
 )
-from dbc.core.tls_manager import TlsManager
+from dbc.core.tls_manager import TlsBundle, TlsManager
 
 
 @dataclass(frozen=True)
@@ -35,18 +36,27 @@ class ClientTarget:
 class DatabaseManager:
     MAX_ERROR_LOG_BYTES = 10 * 1024 * 1024
     INIT_MARKER_NAME = ".dbc_initializing"
+    MANAGED_USER_MARKER_NAME = ".dbc_managed_user"
 
     def __init__(self, app_config: AppConfig | None = None):
         self.active_processes: Dict[str, subprocess.Popen] = {}
         self.active_configs: Dict[str, DatabaseConfig] = {}
         self.active_ca_paths: Dict[str, Path] = {}
+        self.active_tls_bundles: Dict[str, TlsBundle] = {}
         self.active_tls_fingerprints: Dict[str, tuple[str, str, str]] = {}
         self.databases_dir = Path("databases")
         self.databases_dir.mkdir(parents=True, exist_ok=True)
         secure_path(self.databases_dir, is_dir=True)
         self.tls_manager = TlsManager(certs_dir=Path("certs"), databases_dir=self.databases_dir)
         self.binaries_dir = BinaryManager.resolve_binaries_dir(Path("mariaDB_binaries"))
-        BinaryManager.ensure_binaries(self.binaries_dir)
+        self.redis_binaries_dir: Path | None = None
+        should_ensure_mariadb = (
+            app_config is None
+            or not app_config.databases
+            or any(not db.is_redis_family() for db in app_config.databases.values())
+        )
+        if should_ensure_mariadb:
+            BinaryManager.ensure_binaries(self.binaries_dir)
         self._map_lock = threading.Lock()
         self._db_locks: Dict[str, threading.RLock] = {}
         self._starting_ports: Dict[int, str] = {}
@@ -63,6 +73,19 @@ class DatabaseManager:
     def get_active_ca_path(self, name: str) -> Path | None:
         with self._map_lock:
             return self.active_ca_paths.get(name)
+
+    def get_active_tls_bundle(self, name: str) -> TlsBundle | None:
+        with self._map_lock:
+            return self.active_tls_bundles.get(name)
+
+    def get_databases_dir(self) -> Path:
+        return self.databases_dir.resolve()
+
+    def _get_or_resolve_redis_binaries_dir(self) -> Path:
+        with self._map_lock:
+            if self.redis_binaries_dir is None:
+                self.redis_binaries_dir = RedisEngine.resolve_binaries_dir(Path("redis_binaries"))
+            return self.redis_binaries_dir
 
     def _resolve_tls_file_paths(self, name: str, cfg: DatabaseConfig) -> tuple[Path, Path, Path]:
         if cfg.ssl_ca.strip() or cfg.ssl_cert.strip() or cfg.ssl_key.strip():
@@ -150,22 +173,76 @@ class DatabaseManager:
             return "::1"
         return ip
 
+    def _collect_pid_files(self) -> dict[int, Path]:
+        pid_files: dict[int, Path] = {}
+        my_pid = os.getpid()
+        try:
+            for sub in self.databases_dir.iterdir():
+                if sub.is_symlink() or not sub.is_dir():
+                    continue
+                for fname in ("redis.pid", "mysql.pid"):
+                    pf = sub / fname
+                    if pf.is_symlink() or not pf.is_file():
+                        continue
+                    try:
+                        raw = pf.read_text(encoding="utf-8").strip()
+                        if raw.isdigit():
+                            pid = int(raw)
+                            if pid > 1 and pid != my_pid:
+                                pid_files[pid] = pf
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return pid_files
+
+    @staticmethod
+    def _is_zombie_proc(pid: int) -> bool:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            after = stat_text.rpartition(")")[2].lstrip()
+            return after.startswith("Z")
+        except OSError:
+            return False
+
     def _cleanup_zombies(self) -> None:
         target_marker = str(self.databases_dir.resolve())
+        bin_marker = str(self.binaries_dir.resolve())
+        redis_bin_marker = str(Path("redis_binaries").resolve())
+        pid_files = self._collect_pid_files()
         LogManager.debug(f"Scanning for orphaned database processes matching: {target_marker}")
         try:
             if BinaryManager.is_windows():
                 safe_marker = target_marker.replace("'", "''")
+                safe_maria_bin = f"{bin_marker}\\".replace("'", "''")
+                safe_redis_bin = f"{redis_bin_marker}\\".replace("'", "''")
+                pid_cond = ""
+                if pid_files:
+                    pid_list = ",".join(str(p) for p in pid_files)
+                    pid_cond = f" -or (@({pid_list}) -contains $_.ProcessId)"
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process | Where-Object { "
+                    "($_.Name -like 'mysqld*' -or $_.Name -like 'mariadbd*' "
+                    "-or $_.Name -like 'redis-server*' -or $_.Name -like 'valkey-server*') -and ("
+                    f"($_.CommandLine -and ($_.CommandLine.Contains('{safe_marker}\\') "
+                    f"-or $_.CommandLine.Contains('{safe_marker} ') -or $_.CommandLine.EndsWith('{safe_marker}'))) "
+                    f"-or ($_.ExecutablePath -and ($_.ExecutablePath.StartsWith('{safe_maria_bin}', [System.StringComparison]::OrdinalIgnoreCase) "
+                    f"-or $_.ExecutablePath.StartsWith('{safe_redis_bin}', [System.StringComparison]::OrdinalIgnoreCase)))"
+                    f"{pid_cond}"
+                    ") } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                )
                 subprocess.run(
-                    [
-                        "powershell", "-NoProfile", "-Command",
-                        f"Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and ($_.CommandLine.Contains('{safe_marker}\\') -or $_.CommandLine.Contains('{safe_marker} ') -or $_.CommandLine.EndsWith('{safe_marker}')) -and ($_.Name -like 'mysqld*' -or $_.Name -like 'mariadbd*') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-                    ],
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
                     check=False,
                 )
+                for pf in pid_files.values():
+                    try:
+                        pf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             else:
                 res = subprocess.run(
                     ["ps", "-eo", "pid=,args="],
@@ -173,33 +250,68 @@ class DatabaseManager:
                     text=True,
                     check=False,
                 )
+                live_pids: set[int] = set()
+                cleaned_pids: set[int] = set()
                 for line in res.stdout.splitlines():
                     parts = line.strip().split(None, 1)
-                    if len(parts) < 2:
+                    if len(parts) < 2 or not parts[0].isdigit():
                         continue
-                    pid_str, args = parts[0], parts[1]
-                    if not pid_str.isdigit() or int(pid_str) == os.getpid():
+                    pid = int(parts[0])
+                    live_pids.add(pid)
+                    args = parts[1]
+                    if pid == os.getpid():
                         continue
                     args_lower = args.lower()
-                    is_db_bin = any(b in args_lower for b in ("mariadbd", "mysqld"))
+                    is_db_bin = any(
+                        b in args_lower for b in ("mariadbd", "mysqld", "redis-server", "valkey-server")
+                    )
+                    if not is_db_bin:
+                        continue
                     matches_marker = (
                         f"{target_marker}{os.sep}" in args
                         or f"{target_marker} " in args
                         or args.endswith(target_marker)
                     )
-                    if is_db_bin and matches_marker:
-                        pid = int(pid_str)
+                    proc_cwd: str | None = None
+                    if not matches_marker:
+                        try:
+                            proc_cwd = os.readlink(f"/proc/{pid}/cwd")
+                            if proc_cwd == target_marker or proc_cwd.startswith(f"{target_marker}{os.sep}"):
+                                matches_marker = True
+                        except OSError:
+                            proc_cwd = None
+                    if not matches_marker and pid in pid_files:
+                        if proc_cwd is None:
+                            # /proc unavailable (e.g., macOS) — PID file + matching DB binary name
+                            matches_marker = True
+                        elif (
+                            proc_cwd == target_marker
+                            or proc_cwd.startswith(f"{target_marker}{os.sep}")
+                            or proc_cwd == bin_marker
+                            or proc_cwd.startswith(f"{bin_marker}{os.sep}")
+                        ):
+                            matches_marker = True
+                    if matches_marker:
                         print(f"Cleaning up orphaned database process from previous run: {pid}")
+                        cleaned_pids.add(pid)
                         try:
                             os.kill(pid, signal.SIGTERM)
                             for _ in range(6):
                                 time.sleep(0.5)
                                 os.kill(pid, 0)
+                                if self._is_zombie_proc(pid):
+                                    raise ProcessLookupError()
                             os.kill(pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
                         except Exception:
-                            subprocess.run(["kill", "-9", pid_str], check=False)
+                            subprocess.run(["kill", "-9", str(pid)], check=False)
+                for pid, pf in pid_files.items():
+                    if pid in cleaned_pids or pid not in live_pids:
+                        try:
+                            pf.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         except Exception as e:
             LogManager.debug(f"Zombie cleanup check skipped: {e}")
 
@@ -220,7 +332,12 @@ class DatabaseManager:
         name: str,
         config: DatabaseConfig,
         override_ca_path: Path | None = None,
+        override_tls_bundle: TlsBundle | None = None,
     ) -> bool:
+        if config.is_redis_family():
+            bundle = override_tls_bundle if override_tls_bundle is not None else self.get_active_tls_bundle(name)
+            ca_path = override_ca_path if override_ca_path is not None else self.get_active_ca_path(name)
+            return RedisEngine.ping(name, config, tls_bundle=bundle, override_ca_path=ca_path)
         host = self.resolve_connect_host(config.ip)
         ext = ".exe" if BinaryManager.is_windows() else ""
         mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
@@ -573,6 +690,7 @@ class DatabaseManager:
         require_secure_transport: bool = True,
         require_x509: bool = False,
         allowed_hosts: str = "",
+        previous_user: str = "",
     ) -> str:
         safe_pass = escape_sql_literal(password or "")
         sys_user = getpass.getuser()
@@ -609,6 +727,15 @@ class DatabaseManager:
             lines.append(f"DROP USER IF EXISTS '{esc_sys}'@'localhost';")
             lines.append(f"DELETE FROM mysql.global_priv WHERE User='{esc_sys}';")
             lines.append(f"DELETE FROM mysql.db WHERE User='{esc_sys}';")
+        if (
+            previous_user
+            and re.fullmatch(r"[a-zA-Z0-9_]{1,80}", previous_user)
+            and previous_user.lower() != "root"
+            and previous_user.lower() != safe_user.lower()
+        ):
+            esc_prev = escape_sql_literal(previous_user)
+            lines.append(f"DELETE FROM mysql.global_priv WHERE User='{esc_prev}';")
+            lines.append(f"DELETE FROM mysql.db WHERE User='{esc_prev}';")
         lines.append("FLUSH PRIVILEGES;")
 
         root_hosts = ["localhost", "127.0.0.1", "::1"]
@@ -675,6 +802,16 @@ class DatabaseManager:
         require_x509: bool = False,
         allowed_hosts: str = "",
     ) -> None:
+        marker_path = data_dir / self.MANAGED_USER_MARKER_NAME
+        prev_user = ""
+        if not marker_path.is_symlink() and marker_path.is_file():
+            try:
+                raw_prev = marker_path.read_text(encoding="utf-8").strip()
+                if re.fullmatch(r"[a-zA-Z0-9_]{1,80}", raw_prev):
+                    prev_user = raw_prev
+            except OSError:
+                prev_user = ""
+
         sql = self._build_bootstrap_sql(
             db_name,
             safe_user,
@@ -684,6 +821,7 @@ class DatabaseManager:
             require_secure_transport=require_secure_transport,
             require_x509=require_x509,
             allowed_hosts=allowed_hosts,
+            previous_user=prev_user,
         )
         cmd = [
             str(mysqld.resolve()),
@@ -711,11 +849,21 @@ class DatabaseManager:
                 msg += f": {details}"
             raise RuntimeError(msg)
 
-    def _prepare_error_log(self, data_dir: Path) -> Path:
-        err_log_path = data_dir / "mariadb_error.log"
+        if marker_path.is_symlink():
+            raise PermissionError(f"Refusing to write symlinked managed-user marker: {marker_path}")
+        if os.name != "nt":
+            fd = os.open(marker_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as mf:
+                mf.write(f"{safe_user}\n")
+        else:
+            marker_path.write_text(f"{safe_user}\n", encoding="utf-8")
+        secure_path(marker_path, is_dir=False)
+
+    def _prepare_error_log(self, data_dir: Path, filename: str = "mariadb_error.log") -> Path:
+        err_log_path = data_dir / filename
         try:
             if err_log_path.exists() and err_log_path.stat().st_size > self.MAX_ERROR_LOG_BYTES:
-                old_log = data_dir / "mariadb_error.log.old"
+                old_log = data_dir / f"{filename}.old"
                 shutil.move(str(err_log_path), str(old_log))
             if not err_log_path.exists():
                 err_log_path.touch()
@@ -765,11 +913,17 @@ class DatabaseManager:
                 print(f"Invalid port for database '{name}': {config.port}", file=sys.stderr)
                 return False
 
-            safe_user = config.username or "root"
-            if len(safe_user) > 80 or not re.fullmatch(r"[a-zA-Z0-9_]+", safe_user):
+            is_redis = config.is_redis_family()
+            safe_user = config.username or ("default" if is_redis else "root")
+            user_re = r"[a-zA-Z0-9_.-]+" if is_redis else r"[a-zA-Z0-9_]+"
+            if len(safe_user) > 80 or not re.fullmatch(user_re, safe_user):
                 print(
                     f"Invalid username for database '{name}': "
-                    "must be 1-80 alphanumeric characters and underscores.",
+                    + (
+                        "must be 1-80 alphanumeric characters, '_', '.', or '-'."
+                        if is_redis
+                        else "must be 1-80 alphanumeric characters and underscores."
+                    ),
                     file=sys.stderr,
                 )
                 return False
@@ -794,13 +948,7 @@ class DatabaseManager:
                 port_reserved = True
 
             try:
-                print(f"Starting database: {name} on port {config.port}...")
-                with self._map_lock:
-                    if not self.active_processes:
-                        if not BinaryManager.ensure_binaries(self.binaries_dir):
-                            return False
-                    BinaryManager.ensure_executable_permissions(self.binaries_dir)
-
+                print(f"Starting {config.display_engine()} database: {name} on port {config.port}...")
                 clean_bind_ip = self.normalize_bind_address(config.ip)
                 if not re.fullmatch(r"[a-zA-Z0-9.:_-]+", clean_bind_ip) and clean_bind_ip != "%":
                     raise ValueError("Invalid IP address or hostname in config.")
@@ -814,6 +962,35 @@ class DatabaseManager:
                     return False
 
                 data_dir = self.databases_dir / name
+                if is_redis:
+                    if (data_dir / "mysql").is_dir():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains MariaDB data "
+                            "('mysql/'). Refusing to start as Redis/Valkey.",
+                            file=sys.stderr,
+                        )
+                        return False
+                    return self._start_redis_database(name, config, data_dir)
+
+                if (data_dir / "redis.conf").exists() or (data_dir / "dump.rdb").exists():
+                    print(
+                        f"Failed to start database {name}: directory '{data_dir}' contains Redis/Valkey data "
+                        "('redis.conf'/'dump.rdb'). Refusing to start as MariaDB.",
+                        file=sys.stderr,
+                    )
+                    return False
+
+                with self._map_lock:
+                    has_active_mariadb = any(
+                        not cfg.is_redis_family()
+                        for n, cfg in self.active_configs.items()
+                        if (p := self.active_processes.get(n)) is not None and p.poll() is None
+                    )
+                    if not has_active_mariadb:
+                        if not BinaryManager.ensure_binaries(self.binaries_dir):
+                            return False
+                    BinaryManager.ensure_executable_permissions(self.binaries_dir)
+
                 self._initialize_datadir_if_needed(data_dir)
 
                 tls_bundle = None
@@ -935,6 +1112,7 @@ class DatabaseManager:
                         self.active_ca_paths[name] = started_ca_path
                     else:
                         self.active_ca_paths.pop(name, None)
+                    self.active_tls_bundles.pop(name, None)
                     if tls_fingerprints is not None:
                         self.active_tls_fingerprints[name] = tls_fingerprints
                     else:
@@ -950,6 +1128,122 @@ class DatabaseManager:
                         if self._starting_ports.get(config.port) == name:
                             self._starting_ports.pop(config.port, None)
 
+    def _start_redis_database(self, name: str, config: DatabaseConfig, data_dir: Path) -> bool:
+        if config.allowed_hosts.strip():
+            print(
+                f"[WARNING] Database '{name}' uses {config.display_engine()}, which does not enforce "
+                "allowed-hosts internally. Restrict access via bind IP and firewall rules."
+            )
+        redis_bin_dir = self._get_or_resolve_redis_binaries_dir()
+        if not RedisEngine.ensure_binaries(redis_bin_dir, require_tls=config.ssl, preferred_engine=config.engine):
+            return False
+        server_exe = RedisEngine.find_server_exe(redis_bin_dir, preferred_engine=config.engine)
+        if server_exe is None:
+            raise FileNotFoundError(f"Could not find redis-server/valkey-server in {redis_bin_dir / 'bin'}")
+        caps = RedisEngine.detect_server_capabilities(server_exe, redis_bin_dir)
+        if not caps.ok:
+            raise RuntimeError(f"Redis/Valkey binary failed --version check: {server_exe}")
+        if config.ssl and not caps.supports_tls:
+            raise RuntimeError(
+                f"TLS is enabled for '{name}', but '{server_exe.name}' was built without TLS support."
+            )
+
+        data_dir.mkdir(parents=True, exist_ok=True)
+        secure_path(data_dir, is_dir=True)
+
+        tls_bundle: TlsBundle | None = None
+        tls_fingerprints: tuple[str, str, str] | None = None
+        if config.ssl:
+            tls_bundle = self.tls_manager.ensure_database_tls(name, config)
+            tls_fingerprints = self._read_tls_fingerprints(
+                (tls_bundle.ca_path, tls_bundle.server_cert_path, tls_bundle.server_key_path)
+            )
+
+        socket_file: Path | None = None
+        if not BinaryManager.is_windows():
+            socket_file = resolve_unix_socket_path(config.port, name)
+            try:
+                socket_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        err_log_path = self._prepare_error_log(data_dir, filename="redis_error.log")
+        log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
+
+        conf_path = data_dir / "redis.conf"
+        RedisEngine.write_redis_conf(
+            conf_path=conf_path,
+            data_dir=data_dir,
+            config=config,
+            socket_path=socket_file,
+            tls_bundle=tls_bundle,
+            major_version=caps.major_version,
+        )
+
+        LogManager.debug(f"Launching {config.display_engine()} daemon for '{name}' at {data_dir.resolve()}")
+        env = os.environ.copy()
+        RedisEngine.configure_library_environment(env, redis_bin_dir)
+        err_log_file = open(err_log_path, "a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                [str(server_exe.resolve()), str(conf_path.resolve())],
+                cwd=str(data_dir.resolve()),
+                env=env,
+                stdout=err_log_file,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            err_log_file.close()
+
+        started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
+        started = False
+        for _ in range(60):
+            if proc.poll() is not None:
+                break
+            if (
+                self._check_database_responsive_once(
+                    name, config, override_ca_path=started_ca_path, override_tls_bundle=tls_bundle
+                )
+                and proc.poll() is None
+            ):
+                started = True
+                break
+            time.sleep(0.5)
+
+        if not started:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            if socket_file is not None:
+                try:
+                    socket_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            details = self._read_tail_from_offset(err_log_path, log_offset)
+            raise RuntimeError(
+                f"{config.display_engine()} process for {name} failed to start on port {config.port}{details}"
+            )
+
+        with self._map_lock:
+            self.active_processes[name] = proc
+            self.active_configs[name] = config.copy()
+            if started_ca_path is not None:
+                self.active_ca_paths[name] = started_ca_path
+            else:
+                self.active_ca_paths.pop(name, None)
+            if tls_bundle is not None:
+                self.active_tls_bundles[name] = tls_bundle
+            else:
+                self.active_tls_bundles.pop(name, None)
+            if tls_fingerprints is not None:
+                self.active_tls_fingerprints[name] = tls_fingerprints
+            else:
+                self.active_tls_fingerprints.pop(name, None)
+        print(f"Database {name} ({config.display_engine()}) successfully started!")
+        return True
+
     def stop_database(self, name: str) -> None:
         with self._get_db_lock(name):
             with self._map_lock:
@@ -959,54 +1253,64 @@ class DatabaseManager:
                 proc = self.active_processes.pop(name, None)
                 config = self.active_configs.pop(name, None)
                 ca_path = self.active_ca_paths.pop(name, None)
+                tls_bundle = self.active_tls_bundles.pop(name, None)
                 self.active_tls_fingerprints.pop(name, None)
             if proc is not None:
                 print(f"Stopping database: {name}...")
                 try:
                     if config is not None and proc.poll() is None:
-                        ext = ".exe" if BinaryManager.is_windows() else ""
-                        mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
-                        if not mysqladmin.exists():
-                            mysqladmin = self.binaries_dir / "bin" / f"mariadb-admin{ext}"
-                        if mysqladmin.exists():
-                            LogManager.debug(f"Sending graceful shutdown to '{name}' via mysqladmin on port {config.port}")
-                            target = self.resolve_internal_client_target(name, config, ca_path)
-                            env = os.environ.copy()
-                            BinaryManager.configure_library_environment(env, self.binaries_dir)
-                            with mariadb_client_auth(
-                                config.password,
-                                env,
-                                ssl_ca=target.ssl_ca,
-                                ssl_verify_server_cert=target.verify_server_cert,
-                            ) as (auth_args, pass_fds):
-                                run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
-                                subprocess.run(
-                                    [
-                                        str(mysqladmin.resolve()),
-                                        *auth_args,
-                                        *target.transport_args,
-                                        "-u", "root",
-                                        "shutdown",
-                                    ],
-                                    env=env,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=10,
-                                    check=False,
-                                    **run_kwargs,
-                                )
+                        if config.is_redis_family():
+                            LogManager.debug(
+                                f"Sending graceful SHUTDOWN SAVE to {config.display_engine()} '{name}' "
+                                f"on port {config.port}"
+                            )
+                            RedisEngine.shutdown(name, config, tls_bundle=tls_bundle, override_ca_path=ca_path)
                         else:
-                            try:
-                                self._execute_sql_securely(
-                                    name,
-                                    config,
-                                    "SHUTDOWN;",
-                                    "root",
-                                    config.password,
-                                    override_ca_path=ca_path,
+                            ext = ".exe" if BinaryManager.is_windows() else ""
+                            mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
+                            if not mysqladmin.exists():
+                                mysqladmin = self.binaries_dir / "bin" / f"mariadb-admin{ext}"
+                            if mysqladmin.exists():
+                                LogManager.debug(
+                                    f"Sending graceful shutdown to '{name}' via mysqladmin on port {config.port}"
                                 )
-                            except Exception:
-                                pass
+                                target = self.resolve_internal_client_target(name, config, ca_path)
+                                env = os.environ.copy()
+                                BinaryManager.configure_library_environment(env, self.binaries_dir)
+                                with mariadb_client_auth(
+                                    config.password,
+                                    env,
+                                    ssl_ca=target.ssl_ca,
+                                    ssl_verify_server_cert=target.verify_server_cert,
+                                ) as (auth_args, pass_fds):
+                                    run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
+                                    subprocess.run(
+                                        [
+                                            str(mysqladmin.resolve()),
+                                            *auth_args,
+                                            *target.transport_args,
+                                            "-u", "root",
+                                            "shutdown",
+                                        ],
+                                        env=env,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=10,
+                                        check=False,
+                                        **run_kwargs,
+                                    )
+                            else:
+                                try:
+                                    self._execute_sql_securely(
+                                        name,
+                                        config,
+                                        "SHUTDOWN;",
+                                        "root",
+                                        config.password,
+                                        override_ca_path=ca_path,
+                                    )
+                                except Exception:
+                                    pass
                         try:
                             proc.wait(timeout=10)
                         except subprocess.TimeoutExpired:
@@ -1032,6 +1336,11 @@ class DatabaseManager:
                         try:
                             socket_file = resolve_unix_socket_path(config.port, name)
                             socket_file.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    if config is not None and config.is_redis_family():
+                        try:
+                            (self.databases_dir / name / "redis.pid").unlink(missing_ok=True)
                         except Exception:
                             pass
                 print(f"Database {name} stopped.")

@@ -126,71 +126,96 @@ public class BackupManager {
                 }
                 return false;
             }
+            DatabaseConfig activeCfg = dbManager.getActiveConfig(name);
+            DatabaseConfig effectiveCfg = activeCfg != null ? activeCfg : dbConfig;
+            boolean isRedis = effectiveCfg.isRedisFamily();
+            String dumpExt = isRedis ? ".rdb" : ".sql";
+
             System.out.println("Starting backup for database: " + name);
-            File mysqldumpExe = findMysqldumpExe();
-            if (mysqldumpExe == null) {
-                System.err.println("Could not find mariadb-dump/mysqldump in "
-                        + dbManager.getBinariesDir().getAbsolutePath() + ". Cannot perform logical backup.");
-                return false;
+            File mysqldumpExe = null;
+            if (!isRedis) {
+                mysqldumpExe = findMysqldumpExe();
+                if (mysqldumpExe == null) {
+                    System.err.println("Could not find mariadb-dump/mysqldump in "
+                            + dbManager.getBinariesDir().getAbsolutePath() + ". Cannot perform logical backup.");
+                    return false;
+                }
             }
 
             String dateStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
             String baseName = name + "_" + dateStr;
-            File sqlDump = new File(backupsDir, baseName + ".sql");
+            File dumpFile = new File(backupsDir, baseName + dumpExt);
             File zipArchive = new File(backupsDir, baseName + ".zip");
             int counter = 1;
-            while (sqlDump.exists() || zipArchive.exists()) {
-                sqlDump = new File(backupsDir, baseName + "_" + counter + ".sql");
-                zipArchive = new File(backupsDir, baseName + "_" + counter + ".zip");
+            while (zipArchive.exists()
+                    || new File(backupsDir, baseName + ".sql").exists()
+                    || new File(backupsDir, baseName + ".rdb").exists()) {
+                String numbered = baseName + "_" + counter;
+                dumpFile = new File(backupsDir, numbered + dumpExt);
+                zipArchive = new File(backupsDir, numbered + ".zip");
                 counter++;
+                if (!zipArchive.exists()
+                        && !new File(backupsDir, numbered + ".sql").exists()
+                        && !new File(backupsDir, numbered + ".rdb").exists()) {
+                    break;
+                }
             }
-            DatabaseConfig activeCfg = dbManager.getActiveConfig(name);
-            DatabaseConfig effectiveCfg = activeCfg != null ? activeCfg : dbConfig;
-            DatabaseManager.ClientTarget target = dbManager.resolveInternalClientTarget(name, effectiveCfg, null);
 
             try {
-                if (!sqlDump.exists()) {
-                    sqlDump.createNewFile();
-                }
-                SecurityUtils.secureFile(sqlDump.toPath());
-
-                Path myCnf = SecurityUtils.createSecureTempFile("dbc_dump_", ".cnf");
-                try {
-                    SecurityUtils.writeMyCnf(myCnf, effectiveCfg.getPassword(), target.sslCa(),
-                            target.verifyServerCert());
-
-                    List<String> cmd = new ArrayList<>();
-                    cmd.add(mysqldumpExe.getAbsolutePath());
-                    cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
-                    cmd.addAll(target.transportArgs());
-                    cmd.add("--single-transaction");
-                    cmd.add("--quick");
-                    cmd.add("--routines");
-                    cmd.add("--events");
-                    cmd.add("--triggers");
-                    cmd.add("-u");
-                    cmd.add("root");
-                    cmd.add(name);
-                    ProcessBuilder pb = new ProcessBuilder(cmd);
-                    BinaryManager.configureLibraryEnvironment(pb.environment(), dbManager.getBinariesDir());
-                    pb.redirectOutput(sqlDump);
-                    Process process = pb.start();
-                    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
-                    Thread errDrain = startStreamDrain(process.getErrorStream(), errBuf, 16384, "dbc-dump-err");
-                    boolean finished = process.waitFor(5, TimeUnit.MINUTES);
-                    if (!finished) {
-                        process.destroyForcibly();
-                        errDrain.join(1000);
-                        throw new RuntimeException("mysqldump timed out after 5 minutes.");
+                if (isRedis) {
+                    Path dataDir = dbManager.getDatabasesDir().toPath().resolve(name);
+                    RedisEngine.createBackupSnapshot(
+                            name,
+                            effectiveCfg,
+                            dataDir,
+                            dumpFile.toPath(),
+                            dbManager.getActiveTlsBundle(name),
+                            dbManager.getActiveCaPath(name));
+                } else {
+                    DatabaseManager.ClientTarget target = dbManager.resolveInternalClientTarget(name, effectiveCfg, null);
+                    if (!dumpFile.exists()) {
+                        dumpFile.createNewFile();
                     }
-                    errDrain.join(2000);
-                    if (process.exitValue() != 0) {
-                        String errText = errBuf.toString(StandardCharsets.UTF_8).trim();
-                        throw new RuntimeException("mysqldump failed with exit code " + process.exitValue()
-                                + (errText.isEmpty() ? "" : ": " + errText));
+                    SecurityUtils.secureFile(dumpFile.toPath());
+
+                    Path myCnf = SecurityUtils.createSecureTempFile("dbc_dump_", ".cnf");
+                    try {
+                        SecurityUtils.writeMyCnf(myCnf, effectiveCfg.getPassword(), target.sslCa(),
+                                target.verifyServerCert());
+
+                        List<String> cmd = new ArrayList<>();
+                        cmd.add(mysqldumpExe.getAbsolutePath());
+                        cmd.add("--defaults-file=" + myCnf.toAbsolutePath());
+                        cmd.addAll(target.transportArgs());
+                        cmd.add("--single-transaction");
+                        cmd.add("--quick");
+                        cmd.add("--routines");
+                        cmd.add("--events");
+                        cmd.add("--triggers");
+                        cmd.add("-u");
+                        cmd.add("root");
+                        cmd.add(name);
+                        ProcessBuilder pb = new ProcessBuilder(cmd);
+                        BinaryManager.configureLibraryEnvironment(pb.environment(), dbManager.getBinariesDir());
+                        pb.redirectOutput(dumpFile);
+                        Process process = pb.start();
+                        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                        Thread errDrain = startStreamDrain(process.getErrorStream(), errBuf, 16384, "dbc-dump-err");
+                        boolean finished = process.waitFor(5, TimeUnit.MINUTES);
+                        if (!finished) {
+                            process.destroyForcibly();
+                            errDrain.join(1000);
+                            throw new RuntimeException("mysqldump timed out after 5 minutes.");
+                        }
+                        errDrain.join(2000);
+                        if (process.exitValue() != 0) {
+                            String errText = errBuf.toString(StandardCharsets.UTF_8).trim();
+                            throw new RuntimeException("mysqldump failed with exit code " + process.exitValue()
+                                    + (errText.isEmpty() ? "" : ": " + errText));
+                        }
+                    } finally {
+                        Files.deleteIfExists(myCnf);
                     }
-                } finally {
-                    Files.deleteIfExists(myCnf);
                 }
 
                 boolean hasPassword = appConfig.getPassword() != null && appConfig.getPassword().length > 0;
@@ -203,7 +228,7 @@ public class BackupManager {
                     }
                     try (ZipFile zipFile = hasPassword ? new ZipFile(zipArchive, appConfig.getPassword())
                             : new ZipFile(zipArchive)) {
-                        zipFile.addFile(sqlDump, zipParameters);
+                        zipFile.addFile(dumpFile, zipParameters);
                     }
                     SecurityUtils.secureFile(zipArchive.toPath());
                 } catch (Exception zipEx) {
@@ -212,14 +237,15 @@ public class BackupManager {
                     }
                     throw zipEx;
                 }
-                System.out.println("Successfully created " + (hasPassword ? "encrypted " : "") + "logical backup: "
-                        + zipArchive.getName());
+                String kindLabel = isRedis ? "RDB snapshot" : "logical";
+                System.out.println("Successfully created " + (hasPassword ? "encrypted " : "")
+                        + kindLabel + " backup: " + zipArchive.getName());
             } catch (Exception e) {
                 System.err.println("Failed to create backup for " + name + ": " + e.getMessage());
                 return false;
             } finally {
-                if (sqlDump.exists()) {
-                    sqlDump.delete();
+                if (dumpFile.exists()) {
+                    dumpFile.delete();
                 }
             }
 

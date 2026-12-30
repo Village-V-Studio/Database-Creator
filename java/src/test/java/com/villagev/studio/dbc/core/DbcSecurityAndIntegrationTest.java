@@ -168,6 +168,22 @@ public class DbcSecurityAndIntegrationTest {
         assertFalse(restrictedText.contains("'app_u'@'%'"));
         assertTrue(restrictedText.contains("DELETE FROM mysql.global_priv WHERE User='app_u' AND Host NOT IN ("));
         assertTrue(restrictedText.contains("DELETE FROM mysql.db WHERE User='app_u' AND Host NOT IN ("));
+
+        StringBuilder prevUserSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(prevUserSql, "mydb", "app_u", "pw".toCharArray(), "127.0.0.1",
+                false, true, false, "", "old_app_u");
+        assertTrue(prevUserSql.toString().contains("DELETE FROM mysql.global_priv WHERE User='old_app_u';"));
+        assertTrue(prevUserSql.toString().contains("DELETE FROM mysql.db WHERE User='old_app_u';"));
+
+        StringBuilder sameUserSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(sameUserSql, "mydb", "app_u", "pw".toCharArray(), "127.0.0.1",
+                false, true, false, "", "app_u");
+        assertFalse(sameUserSql.toString().contains("DELETE FROM mysql.global_priv WHERE User='app_u';"));
+
+        StringBuilder prevRootSql = new StringBuilder();
+        DatabaseManager.writeBootstrapSql(prevRootSql, "mydb", "app_u", "pw".toCharArray(), "127.0.0.1",
+                false, true, false, "", "root");
+        assertFalse(prevRootSql.toString().contains("DELETE FROM mysql.global_priv WHERE User='root';"));
     }
 
     @Test

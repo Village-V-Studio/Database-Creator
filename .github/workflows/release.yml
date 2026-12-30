@@ -133,8 +133,8 @@ jobs:
             echo "## DBC Release ${TAG_NAME}"
             echo ""
             echo "### Included Distributions:"
-            echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries)"
-            echo "- \`DBC.pyz\` — **Python Edition** (Python 3.10+, universal cross-platform ZipApp)"
+            echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries and automatic Redis/Valkey support)"
+            echo "- \`DBC.pyz\` — **Python Edition** (Python 3.10+, universal cross-platform multi-engine ZipApp)"
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 

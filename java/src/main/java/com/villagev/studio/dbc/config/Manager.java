@@ -279,6 +279,7 @@ public class Manager {
     public static String formatDatabaseToml(String name, DatabaseConfig db) {
         StringBuilder sb = new StringBuilder();
         sb.append("[database.").append(name).append("]\n");
+        sb.append("engine = \"").append(escapeTomlBasicString(db.getEngine())).append("\"\n");
         sb.append("ip = \"").append(escapeTomlBasicString(db.getIp())).append("\"\n");
         sb.append("port = ").append(db.getPort()).append("\n");
         sb.append("username = \"").append(escapeTomlBasicString(db.getUsername())).append("\"\n");
@@ -305,6 +306,7 @@ public class Manager {
         StringBuilder sb = new StringBuilder();
         sb.append("# Password omitted for security\n");
         sb.append("[database.").append(name).append("]\n");
+        sb.append("engine = \"").append(escapeTomlBasicString(db.getEngine())).append("\"\n");
         sb.append("ip = \"").append(escapeTomlBasicString(db.getIp())).append("\"\n");
         sb.append("port = ").append(db.getPort()).append("\n");
         sb.append("username = \"").append(escapeTomlBasicString(db.getUsername())).append("\"\n");
@@ -718,6 +720,7 @@ public class Manager {
                 "client-secret = \"\"\n" +
                 "drive-folder = \"DBC_Backups/\"\n\n" +
                 "[database.example]\n" +
+                "engine = \"mariadb\"\n" +
                 "ip = \"127.0.0.1\"\n" +
                 "port = 3306\n" +
                 "username = \"root\"\n" +

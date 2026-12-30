@@ -19,6 +19,7 @@ from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
+from dbc.core.redis_engine import RedisEngine
 from dbc.core.security import create_secure_temp_file, mariadb_client_auth, secure_path
 
 pyzipper: Any
@@ -479,88 +480,122 @@ class BackupManager:
                     print(f"Database {name} is not running. Logical backup requires a running database.")
                 return False
 
+            effective_cfg = self.db_manager.get_active_config(name) or db_config
+            is_redis = effective_cfg.is_redis_family()
+            dump_ext = ".rdb" if is_redis else ".sql"
+
             print(f"Starting backup for database: {name}")
-            mysqldump_exe = self._find_mysqldump_exe()
-            if mysqldump_exe is None:
-                print(
-                    f"Could not find mariadb-dump/mysqldump in {self.db_manager.get_binaries_dir()}. Cannot perform logical backup.",
-                    file=sys.stderr,
-                )
-                return False
+            mysqldump_exe: Path | None = None
+            if not is_redis:
+                mysqldump_exe = self._find_mysqldump_exe()
+                if mysqldump_exe is None:
+                    print(
+                        f"Could not find mariadb-dump/mysqldump in {self.db_manager.get_binaries_dir()}. Cannot perform logical backup.",
+                        file=sys.stderr,
+                    )
+                    return False
 
             date_str = LogManager.now().strftime("%Y-%m-%d_%H-%M-%S")
             base_name = f"{name}_{date_str}"
-            sql_dump = self.backups_dir / f"{base_name}.sql"
+            dump_file = self.backups_dir / f"{base_name}{dump_ext}"
             zip_archive = self.backups_dir / f"{base_name}.zip"
             counter = 1
-            while sql_dump.exists() or zip_archive.exists():
-                sql_dump = self.backups_dir / f"{base_name}_{counter}.sql"
-                zip_archive = self.backups_dir / f"{base_name}_{counter}.zip"
+            while (
+                zip_archive.exists()
+                or (self.backups_dir / f"{base_name}.sql").exists()
+                or (self.backups_dir / f"{base_name}.rdb").exists()
+            ):
+                numbered = f"{base_name}_{counter}"
+                dump_file = self.backups_dir / f"{numbered}{dump_ext}"
+                zip_archive = self.backups_dir / f"{numbered}.zip"
                 counter += 1
-            effective_cfg = self.db_manager.get_active_config(name) or db_config
-            target = self.db_manager.resolve_internal_client_target(name, effective_cfg)
+                if not (
+                    zip_archive.exists()
+                    or (self.backups_dir / f"{numbered}.sql").exists()
+                    or (self.backups_dir / f"{numbered}.rdb").exists()
+                ):
+                    break
 
-            try:
-                sql_dump.touch()
-                secure_path(sql_dump, is_dir=False)
-
-                env = os.environ.copy()
-                BinaryManager.configure_library_environment(env, self.db_manager.get_binaries_dir())
-                with mariadb_client_auth(
-                    effective_cfg.password,
-                    env,
-                    ssl_ca=target.ssl_ca,
-                    ssl_verify_server_cert=target.verify_server_cert,
-                ) as (auth_args, pass_fds), open(sql_dump, "wb") as dump_out:
-                    run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
-                    res = subprocess.run(
-                        [
-                            str(mysqldump_exe.resolve()),
-                            *auth_args,
-                            *target.transport_args,
-                            "--single-transaction",
-                            "--quick",
-                            "--routines",
-                            "--events",
-                            "--triggers",
-                            "-u", "root",
-                            name,
-                        ],
-                        env=env,
-                        stdout=dump_out,
-                        stderr=subprocess.PIPE,
-                        timeout=300,
-                        check=False,
-                        **run_kwargs,
+            if is_redis:
+                try:
+                    data_dir = self.db_manager.get_databases_dir() / name
+                    RedisEngine.create_backup_snapshot(
+                        db_name=name,
+                        config=effective_cfg,
+                        data_dir=data_dir,
+                        dest_rdb_path=dump_file,
+                        tls_bundle=self.db_manager.get_active_tls_bundle(name),
+                        override_ca_path=self.db_manager.get_active_ca_path(name),
                     )
-                if res.returncode != 0:
-                    err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-                    msg = f"mysqldump failed with exit code {res.returncode}"
-                    if err_text:
-                        msg += f": {err_text}"
-                    raise RuntimeError(msg)
-            except Exception as e:
-                sql_dump.unlink(missing_ok=True)
-                print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
-                return False
+                except Exception as e:
+                    dump_file.unlink(missing_ok=True)
+                    print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
+                    return False
+            else:
+                assert mysqldump_exe is not None
+                target = self.db_manager.resolve_internal_client_target(name, effective_cfg)
+                try:
+                    dump_file.touch()
+                    secure_path(dump_file, is_dir=False)
+
+                    env = os.environ.copy()
+                    BinaryManager.configure_library_environment(env, self.db_manager.get_binaries_dir())
+                    with mariadb_client_auth(
+                        effective_cfg.password,
+                        env,
+                        ssl_ca=target.ssl_ca,
+                        ssl_verify_server_cert=target.verify_server_cert,
+                    ) as (auth_args, pass_fds), open(dump_file, "wb") as dump_out:
+                        run_kwargs: dict[str, Any] = {"pass_fds": pass_fds} if pass_fds else {}
+                        res = subprocess.run(
+                            [
+                                str(mysqldump_exe.resolve()),
+                                *auth_args,
+                                *target.transport_args,
+                                "--single-transaction",
+                                "--quick",
+                                "--routines",
+                                "--events",
+                                "--triggers",
+                                "-u", "root",
+                                name,
+                            ],
+                            env=env,
+                            stdout=dump_out,
+                            stderr=subprocess.PIPE,
+                            timeout=300,
+                            check=False,
+                            **run_kwargs,
+                        )
+                    if res.returncode != 0:
+                        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+                        msg = f"mysqldump failed with exit code {res.returncode}"
+                        if err_text:
+                            msg += f": {err_text}"
+                        raise RuntimeError(msg)
+                except Exception as e:
+                    dump_file.unlink(missing_ok=True)
+                    print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
+                    return False
 
             has_password = bool(app_config.password)
             try:
                 if has_password:
-                    create_aes256_zip(zip_archive, sql_dump, app_config.password)
+                    create_aes256_zip(zip_archive, dump_file, app_config.password)
                 else:
                     with zipfile.ZipFile(zip_archive, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                        zf.write(sql_dump, arcname=sql_dump.name)
+                        zf.write(dump_file, arcname=dump_file.name)
                     secure_path(zip_archive, is_dir=False)
             except Exception as e:
                 zip_archive.unlink(missing_ok=True)
                 print(f"Failed to archive backup for {name}: {e}", file=sys.stderr)
                 return False
             finally:
-                sql_dump.unlink(missing_ok=True)
+                dump_file.unlink(missing_ok=True)
 
             enc_label = "encrypted " if has_password else ""
-            print(f"Successfully created {enc_label}logical backup: {zip_archive.name}")
+            kind_label = "RDB snapshot" if is_redis else "logical"
+            print(f"Successfully created {enc_label}{kind_label} backup: {zip_archive.name}")
 
             if zip_archive.exists():
                 self._rotate_local_backups(name, db_config.max_local_backups)

@@ -6,10 +6,11 @@ DBC (Database Creator) security updates are actively provided for the following 
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.2.x   | :white_check_mark: |
-| 1.1.x   | :x:                |
-| 1.0.x   | :x:                |
-| < 1.0   | :x:                |
+|  1.3.x  | :white_check_mark: |
+|  1.2.x  | :x:                |
+|  1.1.x  | :x:                |
+|  1.0.x  | :x:                |
+|  < 1.0  | :x:                |
 
 ---
 
