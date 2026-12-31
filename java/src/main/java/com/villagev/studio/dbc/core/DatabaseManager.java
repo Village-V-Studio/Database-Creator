@@ -21,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -38,6 +39,7 @@ public final class DatabaseManager {
     public static final String MANAGED_USER_MARKER_NAME = ".dbc_managed_user";
 
     private final Map<String, Process> activeProcesses = new ConcurrentHashMap<>();
+    private final Map<String, Long> activePgPids = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> activeConfigs = new ConcurrentHashMap<>();
     private final Map<String, Path> activeCaPaths = new ConcurrentHashMap<>();
     private final Map<String, TlsManager.TlsBundle> activeTlsBundles = new ConcurrentHashMap<>();
@@ -48,6 +50,7 @@ public final class DatabaseManager {
     private final File databasesDir = new File("databases");
     private final File binariesDir;
     private volatile File redisBinariesDir;
+    private volatile File postgresBinariesDir;
     private final TlsManager tlsManager;
     private final ScheduledExecutorService watchdogExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "dbc-watchdog");
@@ -70,7 +73,7 @@ public final class DatabaseManager {
         boolean shouldEnsureMariaDb = appConfig == null
                 || appConfig.getDatabases() == null
                 || appConfig.getDatabases().isEmpty()
-                || appConfig.getDatabases().values().stream().anyMatch(db -> !db.isRedisFamily());
+                || appConfig.getDatabases().values().stream().anyMatch(DatabaseConfig::isMariaDb);
         if (shouldEnsureMariaDb) {
             BinaryManager.ensureBinaries(this.binariesDir);
         }
@@ -84,6 +87,15 @@ public final class DatabaseManager {
                 redisBinariesDir = RedisEngine.resolveBinariesDir(new File("redis_binaries"));
             }
             return redisBinariesDir;
+        }
+    }
+
+    public File getPostgresBinariesDir() {
+        synchronized (portCheckLock) {
+            if (postgresBinariesDir == null) {
+                postgresBinariesDir = PostgresEngine.resolveBinariesDir(new File("postgres_binaries"));
+            }
+            return postgresBinariesDir;
         }
     }
 
@@ -125,7 +137,7 @@ public final class DatabaseManager {
             if (Files.isSymbolicLink(subPath) || !sub.isDirectory()) {
                 continue;
             }
-            for (String fname : new String[] { "redis.pid", "mysql.pid" }) {
+            for (String fname : new String[] { "redis.pid", "mysql.pid", "postmaster.pid" }) {
                 Path pf = subPath.resolve(fname);
                 if (Files.isSymbolicLink(pf)
                         || !Files.isRegularFile(pf, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
@@ -133,12 +145,16 @@ public final class DatabaseManager {
                 }
                 try {
                     String raw = Files.readString(pf, StandardCharsets.UTF_8).trim();
-                    long pid = Long.parseLong(raw);
+                    String firstLine = raw.isEmpty() ? "" : raw.split("\\R", 2)[0].trim();
+                    if (!firstLine.chars().allMatch(Character::isDigit) || firstLine.isEmpty()) {
+                        continue;
+                    }
+                    long pid = Long.parseLong(firstLine);
                     if (pid > 1 && pid != myPid) {
                         var ph = ProcessHandle.of(pid);
                         if (ph.isPresent() && ph.get().isAlive()) {
                             pidFiles.put(pid, pf);
-                        } else {
+                        } else if (!"postmaster.pid".equals(fname)) {
                             Files.deleteIfExists(pf);
                         }
                     }
@@ -160,10 +176,12 @@ public final class DatabaseManager {
     private void cleanupZombies() {
         String exactBinPath = normalizePathLower(binariesDir.toPath());
         String exactRedisBinPath = normalizePathLower(Path.of("redis_binaries"));
+        String exactPgBinPath = normalizePathLower(Path.of("postgres_binaries"));
         String exactDataPath = normalizePathLower(databasesDir.toPath());
         Map<Long, Path> pidFiles = collectPidFiles();
         long myPid = ProcessHandle.current().pid();
         LogManager.debug("Scanning for orphaned database processes matching: " + exactDataPath);
+        List<ProcessHandle> orphans = new ArrayList<>();
         ProcessHandle.allProcesses().forEach(p -> {
             if (p.pid() == myPid) {
                 return;
@@ -179,12 +197,15 @@ public final class DatabaseManager {
                     || normalizedCmd.endsWith("/redis-server")
                     || normalizedCmd.endsWith("/redis-server.exe")
                     || normalizedCmd.endsWith("/valkey-server")
-                    || normalizedCmd.endsWith("/valkey-server.exe");
+                    || normalizedCmd.endsWith("/valkey-server.exe")
+                    || normalizedCmd.endsWith("/postgres")
+                    || normalizedCmd.endsWith("/postgres.exe");
             if (!isDbBinary && normalizedCmd.isEmpty() && !cmdLine.isEmpty()) {
                 isDbBinary = cmdLine.contains("mysqld")
                         || cmdLine.contains("mariadbd")
                         || cmdLine.contains("redis-server")
-                        || cmdLine.contains("valkey-server");
+                        || cmdLine.contains("valkey-server")
+                        || cmdLine.contains("postgres");
             }
             if (!isDbBinary) {
                 return;
@@ -196,7 +217,9 @@ public final class DatabaseManager {
             boolean matchesOurBin = cmdLine.isEmpty() && (normalizedCmd.contains(exactBinPath + "/")
                     || normalizedCmd.equals(exactBinPath)
                     || normalizedCmd.contains(exactRedisBinPath + "/")
-                    || normalizedCmd.equals(exactRedisBinPath));
+                    || normalizedCmd.equals(exactRedisBinPath)
+                    || normalizedCmd.contains(exactPgBinPath + "/")
+                    || normalizedCmd.equals(exactPgBinPath));
 
             String procCwd = null;
             boolean matchesProcCwd = false;
@@ -225,26 +248,41 @@ public final class DatabaseManager {
 
             if (matchesOurData || matchesProcCwd || matchesPidFile || matchesOurBin) {
                 System.out.println("Cleaning up orphaned database process from previous run: " + p.pid());
+                orphans.add(p);
                 p.destroy();
-                try {
-                    for (int i = 0; i < 6 && p.isAlive(); i++) {
-                        Thread.sleep(500);
+            }
+        });
+        if (!orphans.isEmpty()) {
+            try {
+                for (int i = 0; i < 6; i++) {
+                    boolean anyAlive = false;
+                    for (ProcessHandle p : orphans) {
+                        if (p.isAlive()) {
+                            anyAlive = true;
+                            break;
+                        }
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                    if (!anyAlive) {
+                        break;
+                    }
+                    Thread.sleep(500);
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            for (ProcessHandle p : orphans) {
                 if (p.isAlive()) {
                     p.destroyForcibly();
                 }
                 Path pf = pidFiles.remove(p.pid());
-                if (pf != null) {
+                if (pf != null && !"postmaster.pid".equals(pf.getFileName().toString())) {
                     try {
                         Files.deleteIfExists(pf);
                     } catch (IOException ignored) {
                     }
                 }
             }
-        });
+        }
     }
 
     public static boolean isPortOpen(String host, int port, int timeoutMs) {
@@ -358,6 +396,11 @@ public final class DatabaseManager {
             Path caPath = overrideCaPath != null ? overrideCaPath : activeCaPaths.get(name);
             return RedisEngine.ping(name, config, bundle, caPath);
         }
+        if (config.isPostgres()) {
+            TlsManager.TlsBundle bundle = overrideTlsBundle != null ? overrideTlsBundle : activeTlsBundles.get(name);
+            Path caPath = overrideCaPath != null ? overrideCaPath : activeCaPaths.get(name);
+            return PostgresEngine.ping(name, config, bundle, caPath);
+        }
         String host = resolveConnectHost(config.getIp());
         String osExt = BinaryManager.isWindows() ? ".exe" : "";
         File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
@@ -420,8 +463,7 @@ public final class DatabaseManager {
     }
 
     private boolean isDatabaseAlive(String name, DatabaseConfig config) {
-        Process proc = activeProcesses.get(name);
-        if (proc != null && !proc.isAlive()) {
+        if (!isRunning(name)) {
             return false;
         }
         if (checkDatabaseResponsiveOnce(name, config, null)) {
@@ -433,7 +475,7 @@ public final class DatabaseManager {
             Thread.currentThread().interrupt();
             return false;
         }
-        if (proc != null && !proc.isAlive()) {
+        if (!isRunning(name)) {
             return false;
         }
         return checkDatabaseResponsiveOnce(name, config, null);
@@ -451,7 +493,8 @@ public final class DatabaseManager {
                 String name = entry.getKey();
                 DatabaseConfig config = entry.getValue();
                 Process observedProc = activeProcesses.get(name);
-                if (observedProc == null) {
+                Long observedPgPid = activePgPids.get(name);
+                if (observedProc == null && observedPgPid == null) {
                     continue;
                 }
                 LogManager.debug("Watchdog checking database '" + name + "' on port " + config.getPort() + "...");
@@ -459,7 +502,8 @@ public final class DatabaseManager {
                     Object dbLock = dbLocks.computeIfAbsent(name, k -> new Object());
                     synchronized (dbLock) {
                         if (stopping || !activeConfigs.containsKey(name)
-                                || activeProcesses.get(name) != observedProc) {
+                                || activeProcesses.get(name) != observedProc
+                                || !Objects.equals(activePgPids.get(name), observedPgPid)) {
                             continue;
                         }
                         System.err.println("\n[WATCHDOG] WARNING: Database '" + name + "' on port " + config.getPort()
@@ -481,8 +525,10 @@ public final class DatabaseManager {
     }
 
     public List<String> getRunningNames() {
+        Set<String> candidates = new LinkedHashSet<>(activeProcesses.keySet());
+        candidates.addAll(activePgPids.keySet());
         List<String> out = new ArrayList<>();
-        for (String name : new ArrayList<>(activeProcesses.keySet())) {
+        for (String name : candidates) {
             if (isRunning(name)) {
                 out.add(name);
             }
@@ -492,7 +538,10 @@ public final class DatabaseManager {
 
     public boolean isRunning(String name) {
         Process p = activeProcesses.get(name);
-        return p != null && p.isAlive();
+        if (p != null) {
+            return p.isAlive();
+        }
+        return PostgresEngine.isPidAlive(activePgPids.get(name));
     }
 
     public File getBinariesDir() {
@@ -1119,6 +1168,7 @@ public final class DatabaseManager {
                 return true;
             }
             activeProcesses.remove(name);
+            activePgPids.remove(name);
             activeConfigs.remove(name);
 
             if (config == null) {
@@ -1135,15 +1185,24 @@ public final class DatabaseManager {
                 return false;
             }
             boolean isRedis = config.isRedisFamily();
+            boolean isPg = config.isPostgres();
             String safeUser = (config.getUsername() == null || config.getUsername().isEmpty())
-                    ? (isRedis ? "default" : "root")
+                    ? (isRedis ? "default" : (isPg ? "postgres" : "root"))
                     : config.getUsername();
-            String userRegex = isRedis ? "^[a-zA-Z0-9_.-]{1,80}$" : "^[a-zA-Z0-9_]{1,80}$";
+            int maxUserLen = isPg ? 63 : 80;
+            String userRegex = isRedis ? "^[a-zA-Z0-9_.-]{1,80}$" : ("^[a-zA-Z0-9_]{1," + maxUserLen + "}$");
             if (!safeUser.matches(userRegex)) {
                 System.err.println("Invalid username for database '" + name
                         + (isRedis
                                 ? "': must be 1-80 alphanumeric characters, '_', '.', or '-'."
-                                : "': must be 1-80 alphanumeric characters and underscores."));
+                                : (isPg
+                                        ? "': must be 1-63 alphanumeric characters and underscores."
+                                        : "': must be 1-80 alphanumeric characters and underscores.")));
+                return false;
+            }
+            if (isPg && safeUser.toLowerCase(Locale.ROOT).startsWith("pg_")) {
+                System.err.println("Invalid username for PostgreSQL database '" + name
+                        + "': role names starting with 'pg_' are reserved.");
                 return false;
             }
 
@@ -1176,12 +1235,6 @@ public final class DatabaseManager {
                 }
                 String connectHost = resolveConnectHost(cleanBindIp);
 
-                if (isPortOpen(connectHost, config.getPort(), 500)) {
-                    System.err.println("Failed to start database " + name + ": Port " + config.getPort()
-                            + " is already in use on " + connectHost + ".");
-                    return false;
-                }
-
                 File dataDir = new File(databasesDir, name);
                 if (isRedis) {
                     if (new File(dataDir, "mysql").isDirectory()) {
@@ -1190,19 +1243,57 @@ public final class DatabaseManager {
                                 + "Refusing to start as Redis/Valkey.");
                         return false;
                     }
+                    if (new File(dataDir, "PG_VERSION").isFile()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains PostgreSQL data ('PG_VERSION'). "
+                                + "Refusing to start as Redis/Valkey.");
+                        return false;
+                    }
+                } else if (isPg) {
+                    if (new File(dataDir, "mysql").isDirectory()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains MariaDB data ('mysql/'). "
+                                + "Refusing to start as PostgreSQL.");
+                        return false;
+                    }
+                    if (new File(dataDir, "redis.conf").exists() || new File(dataDir, "dump.rdb").exists()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains Redis/Valkey data ('redis.conf'/'dump.rdb'). "
+                                + "Refusing to start as PostgreSQL.");
+                        return false;
+                    }
+                } else {
+                    if (new File(dataDir, "redis.conf").exists() || new File(dataDir, "dump.rdb").exists()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains Redis/Valkey data ('redis.conf'/'dump.rdb'). "
+                                + "Refusing to start as MariaDB.");
+                        return false;
+                    }
+                    if (new File(dataDir, "PG_VERSION").isFile()) {
+                        System.err.println("Failed to start database " + name + ": directory '"
+                                + dataDir.getPath() + "' contains PostgreSQL data ('PG_VERSION'). "
+                                + "Refusing to start as MariaDB.");
+                        return false;
+                    }
+                }
+
+                if (isPortOpen(connectHost, config.getPort(), 500)) {
+                    System.err.println("Failed to start database " + name + ": Port " + config.getPort()
+                            + " is already in use on " + connectHost + ".");
+                    return false;
+                }
+
+                if (isRedis) {
                     return startRedisDatabase(name, config, dataDir);
                 }
-                if (new File(dataDir, "redis.conf").exists() || new File(dataDir, "dump.rdb").exists()) {
-                    System.err.println("Failed to start database " + name + ": directory '"
-                            + dataDir.getPath() + "' contains Redis/Valkey data ('redis.conf'/'dump.rdb'). "
-                            + "Refusing to start as MariaDB.");
-                    return false;
+                if (isPg) {
+                    return startPostgresDatabase(name, config, dataDir, safeUser);
                 }
 
                 synchronized (portCheckLock) {
                     boolean hasActiveMariaDb = activeConfigs.entrySet().stream().anyMatch(e -> {
                         Process p = activeProcesses.get(e.getKey());
-                        return p != null && p.isAlive() && !e.getValue().isRedisFamily();
+                        return p != null && p.isAlive() && e.getValue().isMariaDb();
                     });
                     if (!hasActiveMariaDb) {
                         if (!BinaryManager.ensureBinaries(binariesDir)) {
@@ -1296,7 +1387,12 @@ public final class DatabaseManager {
 
                 Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
                 boolean started = false;
+                boolean abortedForShutdown = false;
                 for (int i = 0; i < 60; i++) {
+                    if (stopping || Thread.currentThread().isInterrupted()) {
+                        abortedForShutdown = true;
+                        break;
+                    }
                     if (!proc.isAlive()) {
                         break;
                     }
@@ -1304,21 +1400,19 @@ public final class DatabaseManager {
                         started = true;
                         break;
                     }
-                    Thread.sleep(500);
-                }
-
-                if (!started) {
-                    proc.destroyForcibly();
                     try {
-                        proc.waitFor(5, TimeUnit.SECONDS);
+                        Thread.sleep(500);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
+                        abortedForShutdown = true;
+                        break;
                     }
-                    if (socketPath != null) {
-                        try {
-                            Files.deleteIfExists(socketPath);
-                        } catch (IOException ignored) {
-                        }
+                }
+
+                if (!started || abortedForShutdown) {
+                    terminateUnregisteredProcess(name, config, proc, socketPath, startedCaPath, null);
+                    if (abortedForShutdown) {
+                        return false;
                     }
                     String details = readTailFromOffset(errLogFile, logOffset);
                     throw new RuntimeException(
@@ -1327,19 +1421,27 @@ public final class DatabaseManager {
                 }
 
                 synchronized (portCheckLock) {
-                    activeProcesses.put(name, proc);
-                    activeConfigs.put(name, config.copy());
-                    if (startedCaPath != null) {
-                        activeCaPaths.put(name, startedCaPath);
+                    if (stopping || Thread.currentThread().isInterrupted()) {
+                        abortedForShutdown = true;
                     } else {
-                        activeCaPaths.remove(name);
+                        activeProcesses.put(name, proc);
+                        activeConfigs.put(name, config.copy());
+                        if (startedCaPath != null) {
+                            activeCaPaths.put(name, startedCaPath);
+                        } else {
+                            activeCaPaths.remove(name);
+                        }
+                        activeTlsBundles.remove(name);
+                        if (tlsFingerprints != null) {
+                            activeTlsFingerprints.put(name, tlsFingerprints);
+                        } else {
+                            activeTlsFingerprints.remove(name);
+                        }
                     }
-                    activeTlsBundles.remove(name);
-                    if (tlsFingerprints != null) {
-                        activeTlsFingerprints.put(name, tlsFingerprints);
-                    } else {
-                        activeTlsFingerprints.remove(name);
-                    }
+                }
+                if (abortedForShutdown) {
+                    terminateUnregisteredProcess(name, config, proc, socketPath, startedCaPath, null);
+                    return false;
                 }
                 System.out.println("Database " + name + " successfully started!");
                 return true;
@@ -1408,9 +1510,10 @@ public final class DatabaseManager {
 
         LogManager.debug("Launching " + config.displayEngine() + " daemon for '" + name + "' at "
                 + dataDir.getAbsolutePath());
-        ProcessBuilder pb = new ProcessBuilder(
-                serverExe.getAbsolutePath(),
-                "-");
+        boolean isWin = BinaryManager.isWindows();
+        ProcessBuilder pb = isWin
+                ? new ProcessBuilder(serverExe.getAbsolutePath(), confPath.toAbsolutePath().toString())
+                : new ProcessBuilder(serverExe.getAbsolutePath(), "-");
         pb.directory(dataDir.getAbsoluteFile());
         LogManager.configureProcessTimezone(pb.environment());
         RedisEngine.configureLibraryEnvironment(pb.environment(), redisBinDir);
@@ -1418,37 +1521,59 @@ public final class DatabaseManager {
         pb.redirectErrorStream(true);
         Process proc = pb.start();
 
-        try (BufferedWriter w = new BufferedWriter(
-                new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
-            RedisEngine.writeRuntimeRedisConf(w, dataDir.toPath(), config, socketPath, tlsBundle, caps.majorVersion());
-        } catch (IOException ignored) {
+        if (!isWin) {
+            try (BufferedWriter w = new BufferedWriter(
+                    new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
+                RedisEngine.writeRuntimeRedisConf(w, dataDir.toPath(), config, socketPath, tlsBundle,
+                        caps.majorVersion());
+            } catch (IOException ignored) {
+            }
         }
 
         Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
+        boolean winAuthApplied = !isWin;
         boolean started = false;
+        boolean abortedForShutdown = false;
         for (int i = 0; i < 60; i++) {
+            if (stopping || Thread.currentThread().isInterrupted()) {
+                abortedForShutdown = true;
+                break;
+            }
             if (!proc.isAlive()) {
                 break;
+            }
+            if (!winAuthApplied) {
+                try {
+                    RedisEngine.applyRuntimeAuth(name, config, caps.majorVersion(), tlsBundle, startedCaPath);
+                    winAuthApplied = true;
+                } catch (IOException connEx) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        abortedForShutdown = true;
+                        break;
+                    }
+                    continue;
+                }
             }
             if (checkDatabaseResponsiveOnce(name, config, startedCaPath, tlsBundle) && proc.isAlive()) {
                 started = true;
                 break;
             }
-            Thread.sleep(500);
-        }
-
-        if (!started) {
-            proc.destroyForcibly();
             try {
-                proc.waitFor(5, TimeUnit.SECONDS);
+                Thread.sleep(500);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                abortedForShutdown = true;
+                break;
             }
-            if (socketPath != null) {
-                try {
-                    Files.deleteIfExists(socketPath);
-                } catch (IOException ignored) {
-                }
+        }
+
+        if (!started || abortedForShutdown) {
+            terminateUnregisteredProcess(name, config, proc, socketPath, startedCaPath, tlsBundle);
+            if (abortedForShutdown) {
+                return false;
             }
             String details = readTailFromOffset(errLogFile, logOffset);
             throw new RuntimeException(config.displayEngine() + " process for " + name
@@ -1456,54 +1581,383 @@ public final class DatabaseManager {
         }
 
         synchronized (portCheckLock) {
-            activeProcesses.put(name, proc);
-            activeConfigs.put(name, config.copy());
-            if (startedCaPath != null) {
-                activeCaPaths.put(name, startedCaPath);
+            if (stopping || Thread.currentThread().isInterrupted()) {
+                abortedForShutdown = true;
             } else {
-                activeCaPaths.remove(name);
+                activeProcesses.put(name, proc);
+                activeConfigs.put(name, config.copy());
+                if (startedCaPath != null) {
+                    activeCaPaths.put(name, startedCaPath);
+                } else {
+                    activeCaPaths.remove(name);
+                }
+                if (tlsBundle != null) {
+                    activeTlsBundles.put(name, tlsBundle);
+                } else {
+                    activeTlsBundles.remove(name);
+                }
+                if (tlsFingerprints != null) {
+                    activeTlsFingerprints.put(name, tlsFingerprints);
+                } else {
+                    activeTlsFingerprints.remove(name);
+                }
             }
-            if (tlsBundle != null) {
-                activeTlsBundles.put(name, tlsBundle);
-            } else {
-                activeTlsBundles.remove(name);
-            }
-            if (tlsFingerprints != null) {
-                activeTlsFingerprints.put(name, tlsFingerprints);
-            } else {
-                activeTlsFingerprints.remove(name);
-            }
+        }
+        if (abortedForShutdown) {
+            terminateUnregisteredProcess(name, config, proc, socketPath, startedCaPath, tlsBundle);
+            return false;
         }
         System.out.println("Database " + name + " (" + config.displayEngine() + ") successfully started!");
         return true;
+    }
+
+    private boolean startPostgresDatabase(String name, DatabaseConfig config, File dataDir, String safeUser)
+            throws Exception {
+        File pgBinDir = getPostgresBinariesDir();
+        if (!PostgresEngine.ensureBinaries(pgBinDir)) {
+            return false;
+        }
+        File pgExe = PostgresEngine.findPostgresExe(pgBinDir);
+        if (pgExe == null) {
+            throw new IllegalStateException("Could not find postgres in "
+                    + new File(pgBinDir, "bin").getAbsolutePath());
+        }
+
+        PostgresEngine.initializeDataDirIfNeeded(pgBinDir, dataDir);
+
+        TlsManager.TlsBundle tlsBundle = null;
+        List<String> tlsFingerprints = null;
+        if (config.isSsl()) {
+            tlsBundle = tlsManager.ensureDatabaseTls(name, config);
+            tlsFingerprints = readTlsFingerprints(List.of(
+                    tlsBundle.caPath(), tlsBundle.serverCertPath(), tlsBundle.serverKeyPath()));
+        }
+
+        Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
+
+        if (BinaryManager.isWindows()) {
+            // On Windows, postgres.exe rejects Administrator accounts directly, while pg_ctl.exe
+            // uses Win32 CreateRestrictedToken to drop admin privileges safely.
+            PostgresEngine.writePostgresqlConf(dataDir.toPath().resolve("postgresql.conf"), config, null, tlsBundle);
+            PostgresEngine.writeWindowsBootstrapPgHbaConf(dataDir.toPath().resolve("pg_hba.conf"), config);
+
+            File errLogFile = prepareErrorLogFile(dataDir, "postgres_error.log");
+            long logOffset = errLogFile.exists() ? errLogFile.length() : 0L;
+
+            LogManager.debug("Launching PostgreSQL via pg_ctl for '" + name + "' at " + dataDir.getAbsolutePath());
+            long pgPid = PostgresEngine.startViaPgCtl(pgBinDir, dataDir, errLogFile);
+            try {
+                if (stopping || Thread.currentThread().isInterrupted()) {
+                    PostgresEngine.shutdown(pgBinDir, dataDir);
+                    PostgresEngine.killPid(pgPid);
+                    return false;
+                }
+                PostgresEngine.applyOnlineBootstrapSql(
+                        dataDir.toPath(), name, safeUser, config.getPassword(), config, tlsBundle, startedCaPath);
+
+                boolean ready = false;
+                boolean abortedForShutdown = false;
+                for (int i = 0; i < 20; i++) {
+                    if (stopping || Thread.currentThread().isInterrupted()) {
+                        abortedForShutdown = true;
+                        break;
+                    }
+                    if (!PostgresEngine.isPidAlive(pgPid)) {
+                        break;
+                    }
+                    if (checkDatabaseResponsiveOnce(name, config, startedCaPath, tlsBundle)) {
+                        ready = true;
+                        break;
+                    }
+                    try {
+                        Thread.sleep(250);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        abortedForShutdown = true;
+                        break;
+                    }
+                }
+                if (abortedForShutdown || !ready) {
+                    PostgresEngine.shutdown(pgBinDir, dataDir);
+                    PostgresEngine.killPid(pgPid);
+                    if (abortedForShutdown) {
+                        return false;
+                    }
+                    String details = readTailFromOffset(errLogFile, logOffset);
+                    throw new RuntimeException("PostgreSQL process for " + name
+                            + " failed healthcheck on port " + config.getPort() + details);
+                }
+            } catch (Exception e) {
+                PostgresEngine.shutdown(pgBinDir, dataDir);
+                PostgresEngine.killPid(pgPid);
+                throw e;
+            }
+
+            boolean abortedForShutdown = false;
+            synchronized (portCheckLock) {
+                if (stopping || Thread.currentThread().isInterrupted()) {
+                    abortedForShutdown = true;
+                } else {
+                    activeProcesses.remove(name);
+                    activePgPids.put(name, pgPid);
+                    activeConfigs.put(name, config.copy());
+                    if (startedCaPath != null) {
+                        activeCaPaths.put(name, startedCaPath);
+                    } else {
+                        activeCaPaths.remove(name);
+                    }
+                    if (tlsBundle != null) {
+                        activeTlsBundles.put(name, tlsBundle);
+                    } else {
+                        activeTlsBundles.remove(name);
+                    }
+                    if (tlsFingerprints != null) {
+                        activeTlsFingerprints.put(name, tlsFingerprints);
+                    } else {
+                        activeTlsFingerprints.remove(name);
+                    }
+                }
+            }
+            if (abortedForShutdown) {
+                PostgresEngine.shutdown(pgBinDir, dataDir);
+                PostgresEngine.killPid(pgPid);
+                return false;
+            }
+            System.out.println("Database " + name + " (PostgreSQL) successfully started!");
+            return true;
+        }
+
+        PostgresEngine.applyBootstrapSql(pgBinDir, dataDir.toPath(), name, safeUser, config.getPassword());
+
+        Path socketDir = PostgresEngine.resolveSocketDir();
+        boolean hasPassword = config.getPassword() != null && config.getPassword().length > 0;
+        PostgresEngine.writePostgresqlConf(dataDir.toPath().resolve("postgresql.conf"), config, socketDir, tlsBundle);
+        PostgresEngine.writePgHbaConf(dataDir.toPath().resolve("pg_hba.conf"), config, hasPassword);
+
+        File errLogFile = prepareErrorLogFile(dataDir, "postgres_error.log");
+        long logOffset = errLogFile.exists() ? errLogFile.length() : 0L;
+
+        LogManager.debug("Launching PostgreSQL daemon for '" + name + "' at " + dataDir.getAbsolutePath());
+        ProcessBuilder pb = new ProcessBuilder(
+                pgExe.getAbsolutePath(),
+                "-D", dataDir.getAbsolutePath());
+        pb.directory(dataDir.getAbsoluteFile());
+        LogManager.configureProcessTimezone(pb.environment());
+        PostgresEngine.configureLibraryEnvironment(pb.environment(), pgBinDir);
+        pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        boolean started = false;
+        boolean abortedForShutdown = false;
+        for (int i = 0; i < 60; i++) {
+            if (stopping || Thread.currentThread().isInterrupted()) {
+                abortedForShutdown = true;
+                break;
+            }
+            if (!proc.isAlive()) {
+                break;
+            }
+            if (checkDatabaseResponsiveOnce(name, config, startedCaPath, tlsBundle) && proc.isAlive()) {
+                started = true;
+                break;
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                abortedForShutdown = true;
+                break;
+            }
+        }
+
+        if (!started || abortedForShutdown) {
+            terminateUnregisteredProcess(name, config, proc, null, startedCaPath, tlsBundle);
+            if (abortedForShutdown) {
+                return false;
+            }
+            String details = readTailFromOffset(errLogFile, logOffset);
+            throw new RuntimeException("PostgreSQL process for " + name
+                    + " failed to start on port " + config.getPort() + details);
+        }
+
+        synchronized (portCheckLock) {
+            if (stopping || Thread.currentThread().isInterrupted()) {
+                abortedForShutdown = true;
+            } else {
+                activeProcesses.put(name, proc);
+                activeConfigs.put(name, config.copy());
+                if (startedCaPath != null) {
+                    activeCaPaths.put(name, startedCaPath);
+                } else {
+                    activeCaPaths.remove(name);
+                }
+                if (tlsBundle != null) {
+                    activeTlsBundles.put(name, tlsBundle);
+                } else {
+                    activeTlsBundles.remove(name);
+                }
+                if (tlsFingerprints != null) {
+                    activeTlsFingerprints.put(name, tlsFingerprints);
+                } else {
+                    activeTlsFingerprints.remove(name);
+                }
+            }
+        }
+        if (abortedForShutdown) {
+            terminateUnregisteredProcess(name, config, proc, null, startedCaPath, tlsBundle);
+            return false;
+        }
+        System.out.println("Database " + name + " (PostgreSQL) successfully started!");
+        return true;
+    }
+
+    private static void waitForDescendantsToExit(List<ProcessHandle> descendants) {
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            for (ProcessHandle ph : descendants) {
+                if (!ph.isAlive()) {
+                    continue;
+                }
+                try {
+                    ph.onExit().get(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    wasInterrupted = true;
+                } catch (Exception ignored) {
+                }
+                if (ph.isAlive()) {
+                    ph.destroyForcibly();
+                    try {
+                        ph.onExit().get(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        wasInterrupted = true;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void terminateUnregisteredProcess(
+            String name,
+            DatabaseConfig config,
+            Process proc,
+            Path socketPath,
+            Path caPath,
+            TlsManager.TlsBundle tlsBundle) {
+        boolean wasInterrupted = Thread.interrupted();
+        List<ProcessHandle> descendants = List.of();
+        try {
+            try {
+                descendants = proc.descendants().toList();
+            } catch (Exception ignored) {
+            }
+            if (proc.isAlive()) {
+                if (config.isPostgres()) {
+                    PostgresEngine.shutdown(getPostgresBinariesDir(), new File(databasesDir, name));
+                } else if (config.isRedisFamily()) {
+                    RedisEngine.shutdown(name, config, tlsBundle, caPath);
+                }
+                try {
+                    proc.waitFor(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    wasInterrupted = true;
+                }
+            }
+            if (proc.isAlive()) {
+                proc.destroy();
+                try {
+                    if (!proc.waitFor(10, TimeUnit.SECONDS)) {
+                        proc.destroyForcibly();
+                        proc.waitFor(5, TimeUnit.SECONDS);
+                    }
+                } catch (InterruptedException ignored) {
+                    wasInterrupted = true;
+                    proc.destroyForcibly();
+                }
+            }
+            waitForDescendantsToExit(descendants);
+        } finally {
+            if (!BinaryManager.isWindows()) {
+                try {
+                    Path sp = config.isPostgres()
+                            ? PostgresEngine.resolveSocketFile(config.getPort())
+                            : socketPath;
+                    if (sp != null) {
+                        Files.deleteIfExists(sp);
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            if (config.isRedisFamily()) {
+                try {
+                    Files.deleteIfExists(new File(new File(databasesDir, name), "redis.pid").toPath());
+                } catch (IOException ignored) {
+                }
+            }
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     public void stopDatabase(String name) {
         Object dbLock = dbLocks.computeIfAbsent(name, k -> new Object());
         synchronized (dbLock) {
             Process proc;
+            Long pgPid;
             DatabaseConfig config;
             Path caPath;
             TlsManager.TlsBundle tlsBundle;
             synchronized (portCheckLock) {
-                if (!activeProcesses.containsKey(name)) {
+                if (!activeProcesses.containsKey(name) && !activePgPids.containsKey(name)) {
                     System.out.println("Database " + name + " is not running (already stopped).");
                     return;
                 }
                 proc = activeProcesses.remove(name);
+                pgPid = activePgPids.remove(name);
                 config = activeConfigs.remove(name);
                 caPath = activeCaPaths.remove(name);
                 tlsBundle = activeTlsBundles.remove(name);
                 activeTlsFingerprints.remove(name);
             }
-            if (proc != null) {
+            if (proc == null && pgPid != null) {
                 try {
                     System.out.println("Stopping database: " + name + "...");
+                    PostgresEngine.shutdown(getPostgresBinariesDir(), new File(databasesDir, name));
+                    for (int i = 0; i < 10 && PostgresEngine.isPidAlive(pgPid); i++) {
+                        Thread.sleep(500);
+                    }
+                    if (PostgresEngine.isPidAlive(pgPid)) {
+                        PostgresEngine.killPid(pgPid);
+                    }
+                    System.out.println("Database " + name + " stopped.");
+                } catch (Exception e) {
+                    PostgresEngine.killPid(pgPid);
+                    System.err.println("Failed to stop database " + name + ": " + e.getMessage());
+                }
+                return;
+            }
+            if (proc != null) {
+                List<ProcessHandle> descendants = List.of();
+                try {
+                    System.out.println("Stopping database: " + name + "...");
+                    try {
+                        descendants = proc.descendants().toList();
+                    } catch (Exception ignored) {
+                    }
                     if (config != null && proc.isAlive()) {
                         if (config.isRedisFamily()) {
                             LogManager.debug("Sending graceful SHUTDOWN SAVE to " + config.displayEngine()
                                     + " '" + name + "' on port " + config.getPort());
                             RedisEngine.shutdown(name, config, tlsBundle, caPath);
+                        } else if (config.isPostgres()) {
+                            LogManager.debug("Sending graceful pg_ctl fast stop to PostgreSQL '" + name
+                                    + "' on port " + config.getPort());
+                            PostgresEngine.shutdown(getPostgresBinariesDir(), new File(databasesDir, name));
                         } else {
                             String osExt = BinaryManager.isWindows() ? ".exe" : "";
                             File mysqladmin = new File(new File(binariesDir, "bin"), "mysqladmin" + osExt);
@@ -1553,9 +2007,12 @@ public final class DatabaseManager {
                             proc.waitFor(5, TimeUnit.SECONDS);
                         }
                     }
+                    waitForDescendantsToExit(descendants);
                     if (!BinaryManager.isWindows() && config != null) {
                         try {
-                            Path socketPath = SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
+                            Path socketPath = config.isPostgres()
+                                    ? PostgresEngine.resolveSocketFile(config.getPort())
+                                    : SecurityUtils.resolveUnixSocketPath(config.getPort(), name);
                             Files.deleteIfExists(socketPath);
                         } catch (Exception ignored) {
                         }
@@ -1578,8 +2035,24 @@ public final class DatabaseManager {
     public void stopAll() {
         stopping = true;
         watchdogExecutor.shutdownNow();
-        for (String name : new ArrayList<>(activeProcesses.keySet())) {
-            stopDatabase(name);
+        try {
+            watchdogExecutor.awaitTermination(20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        while (true) {
+            List<String> names;
+            synchronized (portCheckLock) {
+                Set<String> merged = new LinkedHashSet<>(activeProcesses.keySet());
+                merged.addAll(activePgPids.keySet());
+                names = new ArrayList<>(merged);
+            }
+            if (names.isEmpty()) {
+                break;
+            }
+            for (String name : names) {
+                stopDatabase(name);
+            }
         }
     }
 }

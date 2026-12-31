@@ -129,11 +129,14 @@ public class BackupManager {
             DatabaseConfig activeCfg = dbManager.getActiveConfig(name);
             DatabaseConfig effectiveCfg = activeCfg != null ? activeCfg : dbConfig;
             boolean isRedis = effectiveCfg.isRedisFamily();
-            String dumpExt = isRedis ? ".rdb" : ".sql";
+            boolean isPg = effectiveCfg.isPostgres();
+            File pgBinDir = isPg ? dbManager.getPostgresBinariesDir() : null;
+            boolean pgHasDump = isPg && PostgresEngine.hasPgDump(pgBinDir);
+            String dumpExt = isRedis ? ".rdb" : (isPg ? (pgHasDump ? ".sql" : ".tar") : ".sql");
 
             System.out.println("Starting backup for database: " + name);
             File mysqldumpExe = null;
-            if (!isRedis) {
+            if (!isRedis && !isPg) {
                 mysqldumpExe = findMysqldumpExe();
                 if (mysqldumpExe == null) {
                     System.err.println("Could not find mariadb-dump/mysqldump in "
@@ -149,18 +152,21 @@ public class BackupManager {
             int counter = 1;
             while (zipArchive.exists()
                     || new File(backupsDir, baseName + ".sql").exists()
-                    || new File(backupsDir, baseName + ".rdb").exists()) {
+                    || new File(backupsDir, baseName + ".rdb").exists()
+                    || new File(backupsDir, baseName + ".tar").exists()) {
                 String numbered = baseName + "_" + counter;
                 dumpFile = new File(backupsDir, numbered + dumpExt);
                 zipArchive = new File(backupsDir, numbered + ".zip");
                 counter++;
                 if (!zipArchive.exists()
                         && !new File(backupsDir, numbered + ".sql").exists()
-                        && !new File(backupsDir, numbered + ".rdb").exists()) {
+                        && !new File(backupsDir, numbered + ".rdb").exists()
+                        && !new File(backupsDir, numbered + ".tar").exists()) {
                     break;
                 }
             }
 
+            String kindLabel = isRedis ? "RDB snapshot" : "logical";
             try {
                 if (isRedis) {
                     Path dataDir = dbManager.getDatabasesDir().toPath().resolve(name);
@@ -168,6 +174,14 @@ public class BackupManager {
                             name,
                             effectiveCfg,
                             dataDir,
+                            dumpFile.toPath(),
+                            dbManager.getActiveTlsBundle(name),
+                            dbManager.getActiveCaPath(name));
+                } else if (isPg) {
+                    kindLabel = PostgresEngine.createBackupSnapshot(
+                            name,
+                            effectiveCfg,
+                            pgBinDir,
                             dumpFile.toPath(),
                             dbManager.getActiveTlsBundle(name),
                             dbManager.getActiveCaPath(name));
@@ -237,7 +251,6 @@ public class BackupManager {
                     }
                     throw zipEx;
                 }
-                String kindLabel = isRedis ? "RDB snapshot" : "logical";
                 System.out.println("Successfully created " + (hasPassword ? "encrypted " : "")
                         + kindLabel + " backup: " + zipArchive.getName());
             } catch (Exception e) {

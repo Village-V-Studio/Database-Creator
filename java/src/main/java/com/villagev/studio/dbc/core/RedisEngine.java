@@ -254,19 +254,35 @@ public class RedisEngine {
         }
 
         boolean supportsTls = false;
-        try {
-            ProcessBuilder ppb = new ProcessBuilder(
-                    serverExe.getAbsolutePath(), "--tls-port", "0", "--dbc-probe-stop")
-                    .redirectErrorStream(true);
-            configureLibraryEnvironment(ppb.environment(), effBinDir);
-            Process hp = ppb.start();
-            byte[] hdata = readProcessOutputCapped(hp.getInputStream(), 32768);
-            if (!hp.waitFor(5, TimeUnit.SECONDS)) {
-                hp.destroyForcibly();
+        if (major >= 6) {
+            try {
+                ProcessBuilder ppb = new ProcessBuilder(
+                        serverExe.getAbsolutePath(), "--tls-port", "0", "--dbc-probe-stop")
+                        .redirectErrorStream(true);
+                configureLibraryEnvironment(ppb.environment(), effBinDir);
+                Process hp = ppb.start();
+                List<ProcessHandle> probeDescendants = hp.descendants().toList();
+                byte[] hdata = readProcessOutputCapped(hp.getInputStream(), 32768);
+                if (!hp.waitFor(5, TimeUnit.SECONDS)) {
+                    hp.destroyForcibly();
+                }
+                for (ProcessHandle ph : probeDescendants) {
+                    if (ph.isAlive()) {
+                        try {
+                            ph.onExit().get(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        } catch (Exception ignored) {
+                        }
+                        if (ph.isAlive()) {
+                            ph.destroyForcibly();
+                        }
+                    }
+                }
+                String probeLower = new String(hdata, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                supportsTls = probeLower.contains("dbc-probe-stop") && !probeLower.contains("tls is not supported");
+            } catch (Exception ignored) {
             }
-            String probeLower = new String(hdata, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-            supportsTls = probeLower.contains("dbc-probe-stop") && !probeLower.contains("tls is not supported");
-        } catch (Exception ignored) {
         }
         return new ServerCapabilities(true, major, supportsTls);
     }
@@ -801,6 +817,11 @@ public class RedisEngine {
         }
     }
 
+    private static String normConfPath(Path path) {
+        String s = path.toAbsolutePath().normalize().toString();
+        return BinaryManager.isWindows() ? s.replace('\\', '/') : s;
+    }
+
     private static List<String> buildBaseConfLines(
             Path dataDir,
             DatabaseConfig config,
@@ -829,12 +850,9 @@ public class RedisEngine {
             }
             lines.add("port 0");
             lines.add("tls-port " + config.getPort());
-            lines.add("tls-ca-cert-file \""
-                    + escapeRedisConfString(tlsBundle.caPath().toAbsolutePath().normalize().toString()) + "\"");
-            lines.add("tls-cert-file \""
-                    + escapeRedisConfString(tlsBundle.serverCertPath().toAbsolutePath().normalize().toString()) + "\"");
-            lines.add("tls-key-file \""
-                    + escapeRedisConfString(tlsBundle.serverKeyPath().toAbsolutePath().normalize().toString()) + "\"");
+            lines.add("tls-ca-cert-file \"" + escapeRedisConfString(normConfPath(tlsBundle.caPath())) + "\"");
+            lines.add("tls-cert-file \"" + escapeRedisConfString(normConfPath(tlsBundle.serverCertPath())) + "\"");
+            lines.add("tls-key-file \"" + escapeRedisConfString(normConfPath(tlsBundle.serverKeyPath())) + "\"");
             if (protoSb.length() > 0) {
                 lines.add("tls-protocols \"" + escapeRedisConfString(protoSb.toString()) + "\"");
             }
@@ -851,9 +869,9 @@ public class RedisEngine {
 
         Path resolvedData = dataDir.toAbsolutePath().normalize();
         Path pidFile = resolvedData.resolve("redis.pid");
-        lines.add("dir \"" + escapeRedisConfString(resolvedData.toString()) + "\"");
+        lines.add("dir \"" + escapeRedisConfString(normConfPath(resolvedData)) + "\"");
         lines.add("dbfilename \"dump.rdb\"");
-        lines.add("pidfile \"" + escapeRedisConfString(pidFile.toString()) + "\"");
+        lines.add("pidfile \"" + escapeRedisConfString(normConfPath(pidFile)) + "\"");
         lines.add("save 3600 1");
         lines.add("save 300 100");
         lines.add("save 60 10000");
@@ -870,8 +888,8 @@ public class RedisEngine {
             TlsManager.TlsBundle tlsBundle,
             int majorVersion) throws Exception {
         List<String> lines = buildBaseConfLines(dataDir, config, socketPath, tlsBundle, false);
-        lines.add("# Authentication credentials are supplied in-memory via stdin by Database Creator");
-        if (majorVersion >= 6) {
+        lines.add("# Authentication credentials are supplied in-memory by Database Creator");
+        if (majorVersion >= 6 && !BinaryManager.isWindows()) {
             lines.add("user default off resetpass");
         }
 
@@ -1213,12 +1231,21 @@ public class RedisEngine {
             DatabaseConfig config,
             TlsManager.TlsBundle tlsBundle,
             Path overrideCaPath) throws Exception {
+        boolean hasCustomTls = (config.getSslCa() != null && !config.getSslCa().isBlank())
+                || (config.getSslCert() != null && !config.getSslCert().isBlank())
+                || (config.getSslKey() != null && !config.getSslKey().isBlank());
         Path caPath = overrideCaPath;
         if (caPath == null && tlsBundle != null) {
             caPath = tlsBundle.caPath();
         }
         if (caPath == null && !config.getSslCa().isBlank()) {
             caPath = Path.of(config.getSslCa()).toAbsolutePath().normalize();
+        }
+        if (caPath == null && tlsBundle == null && !hasCustomTls) {
+            Path managedCa = Path.of("certs", "ca.pem");
+            if (Files.isRegularFile(managedCa) && !Files.isSymbolicLink(managedCa)) {
+                caPath = managedCa.toAbsolutePath().normalize();
+            }
         }
 
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
@@ -1249,6 +1276,14 @@ public class RedisEngine {
                 && Files.isRegularFile(tlsBundle.serverKeyPath())) {
             clientCert = tlsBundle.serverCertPath();
             clientKey = tlsBundle.serverKeyPath();
+        } else if (config.isRequireX509() && tlsBundle == null && !hasCustomTls) {
+            Path sc = Path.of("certs", "client", "client-cert.pem");
+            Path sk = Path.of("certs", "client", "client-key.pem");
+            if (Files.isRegularFile(sc) && Files.isRegularFile(sk)
+                    && !Files.isSymbolicLink(sc) && !Files.isSymbolicLink(sk)) {
+                clientCert = sc.toAbsolutePath().normalize();
+                clientKey = sk.toAbsolutePath().normalize();
+            }
         }
         if (clientCert != null && clientKey != null
                 && Files.isRegularFile(clientCert) && Files.isRegularFile(clientKey)) {
@@ -1278,14 +1313,19 @@ public class RedisEngine {
     private static PrivateKey loadPkcs8PrivateKey(Path keyPath) {
         try {
             String pem = Files.readString(keyPath, StandardCharsets.UTF_8);
-            if (!pem.contains("BEGIN PRIVATE KEY")) {
-                return null;
+            byte[] der;
+            if (pem.contains("BEGIN PRIVATE KEY")) {
+                String base64 = pem
+                        .replace("-----BEGIN PRIVATE KEY-----", "")
+                        .replace("-----END PRIVATE KEY-----", "")
+                        .replaceAll("\\s+", "");
+                der = Base64.getDecoder().decode(base64);
+            } else {
+                der = convertPemKeyToPkcs8Der(pem);
+                if (der == null || der.length == 0) {
+                    return null;
+                }
             }
-            String base64 = pem
-                    .replace("-----BEGIN PRIVATE KEY-----", "")
-                    .replace("-----END PRIVATE KEY-----", "")
-                    .replaceAll("\\s+", "");
-            byte[] der = Base64.getDecoder().decode(base64);
             PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
             for (String alg : new String[] { "EC", "RSA", "Ed25519" }) {
                 try {
@@ -1296,6 +1336,36 @@ public class RedisEngine {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private static byte[] convertPemKeyToPkcs8Der(String pem) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    "openssl", "pkcs8", "-topk8", "-nocrypt", "-inform", "PEM", "-outform", "DER");
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            Process p = pb.start();
+            try (OutputStream os = p.getOutputStream()) {
+                os.write(pem.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            try (InputStream is = p.getInputStream()) {
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    if (out.size() < 65536) {
+                        out.write(buf, 0, Math.min(r, 65536 - out.size()));
+                    }
+                }
+            }
+            if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            return p.exitValue() == 0 ? out.toByteArray() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static RespTransport openConnection(
@@ -1373,6 +1443,60 @@ public class RedisEngine {
             if (reply.type() == '-') {
                 throw new IOException("Redis/Valkey AUTH failed: " + reply.value());
             }
+        }
+    }
+
+    public static void applyRuntimeAuth(
+            String dbName,
+            DatabaseConfig config,
+            int majorVersion,
+            TlsManager.TlsBundle tlsBundle,
+            Path overrideCaPath) throws Exception {
+        String username = config.getUsername() != null ? config.getUsername().trim() : "default";
+        if (username.isEmpty()) {
+            username = "default";
+        }
+        String password = config.getPassword() != null ? new String(config.getPassword()) : "";
+        boolean isDefaultUser = "default".equalsIgnoreCase(username);
+        String rawIp = DatabaseManager.normalizeBindAddress(config.getIp());
+        boolean isLoopback = DatabaseManager.isLoopbackBindAddress(rawIp);
+
+        validateAclUsername(config, majorVersion);
+
+        try (RespTransport transport = openConnection(dbName, config, 5000, tlsBundle, overrideCaPath)) {
+            RespReader reader = new RespReader(transport);
+            if (majorVersion >= 6) {
+                String authToken = password.isEmpty() ? "nopass" : (">" + password);
+                if (isDefaultUser) {
+                    runRuntimeAuthCmd(transport, reader, "ACL", "SETUSER", "default", "on", "resetpass",
+                            authToken, "~*", "+@all");
+                } else {
+                    runRuntimeAuthCmd(transport, reader, "ACL", "SETUSER", username, "on", "resetpass",
+                            authToken, "~*", "+@all");
+                    runRuntimeAuthCmd(transport, reader, "ACL", "SETUSER", "default", "off", "resetpass");
+                }
+            } else {
+                if (!isDefaultUser) {
+                    System.err.println("[RedisEngine] WARNING: Redis " + majorVersion
+                            + ".x does not support ACL users; falling back to single 'requirepass' password (username '"
+                            + username + "' ignored).");
+                }
+                if (!password.isEmpty()) {
+                    runRuntimeAuthCmd(transport, reader, "CONFIG", "SET", "requirepass", password);
+                }
+            }
+            if (password.isEmpty() && !isLoopback) {
+                runRuntimeAuthCmd(transport, reader, "CONFIG", "SET", "protected-mode", "no");
+            }
+        }
+    }
+
+    private static void runRuntimeAuthCmd(RespTransport transport, RespReader reader, String... parts)
+            throws IOException {
+        transport.writeAll(encodeRespCommand(parts));
+        RespReply reply = reader.readValue();
+        if (reply.type() == '-') {
+            throw new IOException("Redis runtime auth command " + parts[0] + " failed: " + reply.value());
         }
     }
 

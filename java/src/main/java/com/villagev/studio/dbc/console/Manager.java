@@ -73,9 +73,21 @@ public class Manager {
                     .completer(createCompleter())
                     .build();
             PromptIO terminalPrompt = new PromptIO() {
+                private LineReader createWizardReader() {
+                    org.jline.reader.impl.DefaultParser rawParser = new org.jline.reader.impl.DefaultParser();
+                    rawParser.setEscapeChars(new char[0]);
+                    rawParser.setEofOnUnclosedQuote(false);
+                    rawParser.setEofOnEscapedNewLine(false);
+                    return LineReaderBuilder.builder()
+                            .terminal(terminal)
+                            .parser(rawParser)
+                            .option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
+                            .build();
+                }
+
                 @Override
                 public String readLine(String prompt) {
-                    LineReader wizardReader = LineReaderBuilder.builder().terminal(terminal).build();
+                    LineReader wizardReader = createWizardReader();
                     LogManager.setLineReader(wizardReader);
                     try {
                         return wizardReader.readLine(prompt);
@@ -88,7 +100,7 @@ public class Manager {
                 public String readPassword(String prompt) {
                     boolean isDumb = Terminal.TYPE_DUMB.equals(terminal.getType())
                             || Terminal.TYPE_DUMB_COLOR.equals(terminal.getType());
-                    LineReader wizardReader = LineReaderBuilder.builder().terminal(terminal).build();
+                    LineReader wizardReader = createWizardReader();
                     LogManager.setLineReader(wizardReader);
                     try {
                         return isDumb ? wizardReader.readLine(prompt) : wizardReader.readLine(prompt, '*');
@@ -182,7 +194,7 @@ public class Manager {
 
         if (line.equalsIgnoreCase("help") || line.equalsIgnoreCase("?")) {
             System.out.println("Commands:");
-            System.out.println("  create [name] [-e <engine>] - Create a new database interactively (mariadb/redis/valkey)");
+            System.out.println("  create [name] [-e <engine>] - Create a new database interactively (mariadb/postgresql/redis/valkey)");
             System.out.println("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)");
             System.out.println("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)");
             System.out.println("  enable [name1,name2]  - Start databases");
@@ -407,7 +419,7 @@ public class Manager {
             String lower = tok.toLowerCase(Locale.ROOT);
             if (lower.equals("--engine") || lower.equals("-e")) {
                 if (i + 1 >= args.length) {
-                    System.out.println("Missing value for --engine. Usage: create [name] [--engine <mariadb|redis|valkey>]");
+                    System.out.println("Missing value for --engine. Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]");
                     return;
                 }
                 try {
@@ -425,14 +437,14 @@ public class Manager {
                     return;
                 }
             } else if (lower.startsWith("-")) {
-                System.out.println("Unknown option '" + tok + "'. Usage: create [name] [--engine <mariadb|redis|valkey>]");
+                System.out.println("Unknown option '" + tok + "'. Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]");
                 return;
             } else {
                 positional.add(tok);
             }
         }
         if (positional.size() > 1) {
-            System.out.println("Usage: create [name] [--engine <mariadb|redis|valkey>]");
+            System.out.println("Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]");
             return;
         }
         AppConfig config = configManager.getConfig();
@@ -471,7 +483,7 @@ public class Manager {
             } else {
                 while (true) {
                     String rawEngine = promptIO
-                            .readLine("Database engine (mariadb/redis/valkey) [mariadb]: ")
+                            .readLine("Database engine (mariadb/postgresql/redis/valkey) [mariadb]: ")
                             .trim().toLowerCase(Locale.ROOT);
                     if (rawEngine.isEmpty() || rawEngine.equals("1")
                             || rawEngine.equals("mariadb") || rawEngine.equals("mysql")) {
@@ -483,11 +495,16 @@ public class Manager {
                     } else if (rawEngine.equals("3") || rawEngine.equals("valkey")) {
                         engine = "valkey";
                         break;
+                    } else if (rawEngine.equals("4") || rawEngine.equals("postgresql")
+                            || rawEngine.equals("postgres") || rawEngine.equals("pgsql")) {
+                        engine = "postgresql";
+                        break;
                     }
-                    System.out.println("Unsupported engine. Choose mariadb, redis, or valkey.");
+                    System.out.println("Unsupported engine. Choose mariadb, postgresql, redis, or valkey.");
                 }
             }
             boolean isRedis = "redis".equals(engine) || "valkey".equals(engine);
+            boolean isPg = "postgresql".equals(engine);
 
             String ip;
             String normalizedIp;
@@ -558,17 +575,24 @@ public class Manager {
                 break;
             }
 
-            String defaultUser = isRedis ? "default" : "root";
+            String defaultUser = isRedis ? "default" : (isPg ? "postgres" : "root");
+            int maxUserLen = isPg ? 63 : 80;
             String userRegex = isRedis ? "^[a-zA-Z0-9_.-]+$" : "^[a-zA-Z0-9_]+$";
             String username;
             while (true) {
                 String rawUser = promptIO.readLine("Username [" + defaultUser + "]: ").trim();
                 username = rawUser.isEmpty() ? defaultUser : rawUser;
-                if (username.length() <= 80 && username.matches(userRegex)) {
+                if (username.length() <= maxUserLen && username.matches(userRegex)) {
+                    if (isPg && username.toLowerCase(Locale.ROOT).startsWith("pg_")) {
+                        System.out.println("PostgreSQL role names starting with 'pg_' are reserved. Please choose another username.");
+                        continue;
+                    }
                     break;
                 }
                 if (isRedis) {
                     System.out.println("Username must be 1-80 alphanumeric characters, '_', '.', or '-'.");
+                } else if (isPg) {
+                    System.out.println("Username must be 1-63 alphanumeric characters or underscores.");
                 } else {
                     System.out.println("Username must be 1-80 alphanumeric characters or underscores.");
                 }
@@ -644,10 +668,12 @@ public class Manager {
             if (sslEnabled) {
                 String mtlsPrompt = isRedis
                         ? "Require client certificate / mTLS (tls-auth-clients yes)? (y/N): "
-                        : "Require client certificate / mTLS (REQUIRE X509)? (y/N): ";
+                        : (isPg
+                                ? "Require client certificate / mTLS (clientcert=verify-ca)? (y/N): "
+                                : "Require client certificate / mTLS (REQUIRE X509)? (y/N): ");
                 String rawMtls = promptIO.readLine(mtlsPrompt).trim().toLowerCase(Locale.ROOT);
                 requireX509 = rawMtls.equals("y") || rawMtls.equals("yes");
-                if (!isRedis && requireX509 && username.equalsIgnoreCase("root")) {
+                if (!isRedis && !isPg && requireX509 && username.equalsIgnoreCase("root")) {
                     System.out.println("[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
                             + "for internal operations. Consider using a dedicated non-root username for strict mTLS.");
                 }
@@ -1087,7 +1113,7 @@ public class Manager {
             }
         }
         String norm = DatabaseConfig.normalizeEngine(engine);
-        int port = ("redis".equals(norm) || "valkey".equals(norm)) ? 6379 : 3306;
+        int port = ("redis".equals(norm) || "valkey".equals(norm)) ? 6379 : ("postgresql".equals(norm) ? 5432 : 3306);
         while (used.contains(port) && port < 65535) {
             port++;
         }
@@ -1223,7 +1249,7 @@ public class Manager {
                 if (action.equals("create")) {
                     String prev = line.words().get(index - 1).toLowerCase(Locale.ROOT);
                     if (prev.equals("--engine") || prev.equals("-e")) {
-                        for (String eng : new String[] { "mariadb", "redis", "valkey" }) {
+                        for (String eng : new String[] { "mariadb", "postgresql", "redis", "valkey" }) {
                             if (eng.startsWith(word.toLowerCase(Locale.ROOT))) {
                                 candidates.add(new Candidate(eng));
                             }

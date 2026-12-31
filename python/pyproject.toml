@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dbc-database-creator"
 dynamic = ["version"]
-description = "Cross-platform isolated multi-engine Database Manager (MariaDB/MySQL, Redis, Valkey)"
+description = "Cross-platform isolated multi-engine Database Manager (MariaDB/MySQL, PostgreSQL, Redis, Valkey)"
 readme = "../README.md"
 license = { file = "../LICENSE" }
 requires-python = ">=3.10"

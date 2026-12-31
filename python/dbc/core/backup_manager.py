@@ -19,6 +19,7 @@ from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.database_manager import DatabaseManager
 from dbc.core.log_manager import LogManager
+from dbc.core.postgres_engine import PostgresEngine
 from dbc.core.redis_engine import RedisEngine
 from dbc.core.security import create_secure_temp_file, mariadb_client_auth, secure_path
 
@@ -482,11 +483,14 @@ class BackupManager:
 
             effective_cfg = self.db_manager.get_active_config(name) or db_config
             is_redis = effective_cfg.is_redis_family()
-            dump_ext = ".rdb" if is_redis else ".sql"
+            is_pg = effective_cfg.is_postgres()
+            pg_bin_dir = self.db_manager.get_postgres_binaries_dir() if is_pg else None
+            pg_has_dump = PostgresEngine.has_pg_dump(pg_bin_dir) if is_pg else False
+            dump_ext = ".rdb" if is_redis else ((".sql" if pg_has_dump else ".tar") if is_pg else ".sql")
 
             print(f"Starting backup for database: {name}")
             mysqldump_exe: Path | None = None
-            if not is_redis:
+            if not is_redis and not is_pg:
                 mysqldump_exe = self._find_mysqldump_exe()
                 if mysqldump_exe is None:
                     print(
@@ -504,6 +508,7 @@ class BackupManager:
                 zip_archive.exists()
                 or (self.backups_dir / f"{base_name}.sql").exists()
                 or (self.backups_dir / f"{base_name}.rdb").exists()
+                or (self.backups_dir / f"{base_name}.tar").exists()
             ):
                 numbered = f"{base_name}_{counter}"
                 dump_file = self.backups_dir / f"{numbered}{dump_ext}"
@@ -513,9 +518,11 @@ class BackupManager:
                     zip_archive.exists()
                     or (self.backups_dir / f"{numbered}.sql").exists()
                     or (self.backups_dir / f"{numbered}.rdb").exists()
+                    or (self.backups_dir / f"{numbered}.tar").exists()
                 ):
                     break
 
+            kind_label = "RDB snapshot" if is_redis else "logical"
             if is_redis:
                 try:
                     data_dir = self.db_manager.get_databases_dir() / name
@@ -524,6 +531,21 @@ class BackupManager:
                         config=effective_cfg,
                         data_dir=data_dir,
                         dest_rdb_path=dump_file,
+                        tls_bundle=self.db_manager.get_active_tls_bundle(name),
+                        override_ca_path=self.db_manager.get_active_ca_path(name),
+                    )
+                except Exception as e:
+                    dump_file.unlink(missing_ok=True)
+                    print(f"Failed to create backup for {name}: {e}", file=sys.stderr)
+                    return False
+            elif is_pg:
+                assert pg_bin_dir is not None
+                try:
+                    kind_label = PostgresEngine.create_backup_snapshot(
+                        db_name=name,
+                        config=effective_cfg,
+                        binaries_dir=pg_bin_dir,
+                        dest_file=dump_file,
                         tls_bundle=self.db_manager.get_active_tls_bundle(name),
                         override_ca_path=self.db_manager.get_active_ca_path(name),
                     )
@@ -594,7 +616,6 @@ class BackupManager:
                 dump_file.unlink(missing_ok=True)
 
             enc_label = "encrypted " if has_password else ""
-            kind_label = "RDB snapshot" if is_redis else "logical"
             print(f"Successfully created {enc_label}{kind_label} backup: {zip_archive.name}")
 
             if zip_archive.exists():

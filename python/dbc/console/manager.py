@@ -197,7 +197,7 @@ class ConsoleManager:
                     word = "" if text.endswith(" ") else words[-1]
                     if action == "create":
                         if prev.lower() in ("--engine", "-e"):
-                            for eng in ("mariadb", "redis", "valkey"):
+                            for eng in ("mariadb", "postgresql", "redis", "valkey"):
                                 if eng.startswith(word.lower()):
                                     yield Completion(eng, start_position=-len(word))
                         else:
@@ -242,7 +242,7 @@ class ConsoleManager:
 
         if line.lower() in ("help", "?"):
             print("Commands:")
-            print("  create [name] [-e <engine>] - Create a new database interactively (mariadb/redis/valkey)")
+            print("  create [name] [-e <engine>] - Create a new database interactively (mariadb/postgresql/redis/valkey)")
             print("  delete <name> [-f]    - Delete a database (7-day trash or permanent with -f)")
             print("  tls <name|all> <cmd>  - Manage TLS/mTLS (cmd: status, init, rotate)")
             print("  enable [name1,name2]  - Start databases")
@@ -418,7 +418,7 @@ class ConsoleManager:
             lower = tok.lower()
             if lower in ("--engine", "-e"):
                 if idx + 1 >= len(args):
-                    print("Missing value for --engine. Usage: create [name] [--engine <mariadb|redis|valkey>]")
+                    print("Missing value for --engine. Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]")
                     return
                 try:
                     cli_engine = normalize_engine(args[idx + 1])
@@ -434,14 +434,14 @@ class ConsoleManager:
                     return
                 idx += 1
             elif lower.startswith("-"):
-                print(f"Unknown option '{tok}'. Usage: create [name] [--engine <mariadb|redis|valkey>]")
+                print(f"Unknown option '{tok}'. Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]")
                 return
             else:
                 positional.append(tok)
                 idx += 1
 
         if len(positional) > 1:
-            print("Usage: create [name] [--engine <mariadb|redis|valkey>]")
+            print("Usage: create [name] [--engine <mariadb|postgresql|redis|valkey>]")
             return
         config = self.config_manager.get_config()
         try:
@@ -470,7 +470,7 @@ class ConsoleManager:
             else:
                 while True:
                     raw_engine = self._prompt_line(
-                        "Database engine (mariadb/redis/valkey) [mariadb]: "
+                        "Database engine (mariadb/postgresql/redis/valkey) [mariadb]: "
                     ).strip().lower()
                     if raw_engine in ("", "1", "mariadb", "mysql"):
                         engine = "mariadb"
@@ -481,8 +481,12 @@ class ConsoleManager:
                     if raw_engine in ("3", "valkey"):
                         engine = "valkey"
                         break
-                    print("Unsupported engine. Choose mariadb, redis, or valkey.")
+                    if raw_engine in ("4", "postgresql", "postgres", "pgsql"):
+                        engine = "postgresql"
+                        break
+                    print("Unsupported engine. Choose mariadb, postgresql, redis, or valkey.")
             is_redis = engine in ("redis", "valkey")
+            is_pg = engine == "postgresql"
 
             while True:
                 raw_ip = self._prompt_line("IP address [127.0.0.1]: ").strip()
@@ -535,15 +539,21 @@ class ConsoleManager:
                         continue
                 break
 
-            default_user = "default" if is_redis else "root"
+            default_user = "default" if is_redis else ("postgres" if is_pg else "root")
             user_re = r"[a-zA-Z0-9_.-]+" if is_redis else r"[a-zA-Z0-9_]+"
+            max_user_len = 63 if is_pg else 80
             while True:
                 raw_user = self._prompt_line(f"Username [{default_user}]: ").strip()
                 username = raw_user or default_user
-                if len(username) <= 80 and re.fullmatch(user_re, username):
+                if len(username) <= max_user_len and re.fullmatch(user_re, username):
+                    if is_pg and username.lower().startswith("pg_"):
+                        print("PostgreSQL role names starting with 'pg_' are reserved. Please choose another username.")
+                        continue
                     break
                 if is_redis:
                     print("Username must be 1-80 alphanumeric characters, '_', '.', or '-'.")
+                elif is_pg:
+                    print("Username must be 1-63 alphanumeric characters or underscores.")
                 else:
                     print("Username must be 1-80 alphanumeric characters or underscores.")
 
@@ -606,11 +616,15 @@ class ConsoleManager:
                 mtls_prompt = (
                     "Require client certificate / mTLS (tls-auth-clients yes)? (y/N): "
                     if is_redis
-                    else "Require client certificate / mTLS (REQUIRE X509)? (y/N): "
+                    else (
+                        "Require client certificate / mTLS (clientcert=verify-ca)? (y/N): "
+                        if is_pg
+                        else "Require client certificate / mTLS (REQUIRE X509)? (y/N): "
+                    )
                 )
                 raw_mtls = self._prompt_line(mtls_prompt).strip().lower()
                 require_x509 = raw_mtls in ("y", "yes")
-                if not is_redis and require_x509 and username.lower() == "root":
+                if not is_redis and not is_pg and require_x509 and username.lower() == "root":
                     print(
                         "[WARNING] require-x509 with username 'root' keeps local root usable without X509 "
                         "for internal operations. Consider using a dedicated non-root username for strict mTLS."
@@ -979,7 +993,8 @@ class ConsoleManager:
         used = {db.port for db in config.databases.values() if db is not None}
         if disk_config is not None:
             used.update(db.port for db in disk_config.databases.values() if db is not None)
-        port = 6379 if normalize_engine(engine) in ("redis", "valkey") else 3306
+        norm = normalize_engine(engine)
+        port = 6379 if norm in ("redis", "valkey") else (5432 if norm == "postgresql" else 3306)
         while port in used and port < 65535:
             port += 1
         return port

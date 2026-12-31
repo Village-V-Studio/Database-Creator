@@ -19,6 +19,7 @@ certs/
 logs/
 dbc.lock
 mariaDB_binaries/
+postgres_binaries/
 redis_binaries/
 config.toml
 

@@ -252,19 +252,20 @@ class RedisEngine:
             return ServerCapabilities(False, 0, False)
 
         supports_tls = False
-        try:
-            probe = subprocess.run(
-                [str(server_exe.resolve()), "--tls-port", "0", "--dbc-probe-stop"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            probe_lower = f"{probe.stdout or ''}\n{probe.stderr or ''}".lower()
-            supports_tls = ("dbc-probe-stop" in probe_lower) and ("tls is not supported" not in probe_lower)
-        except Exception:
-            supports_tls = False
+        if major >= 6:
+            try:
+                probe = subprocess.run(
+                    [str(server_exe.resolve()), "--tls-port", "0", "--dbc-probe-stop"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                probe_lower = f"{probe.stdout or ''}\n{probe.stderr or ''}".lower()
+                supports_tls = ("dbc-probe-stop" in probe_lower) and ("tls is not supported" not in probe_lower)
+            except Exception:
+                supports_tls = False
         return ServerCapabilities(True, major, supports_tls)
 
     @classmethod
@@ -649,7 +650,13 @@ class RedisEngine:
                 os.chmod(dst, 0o700)
 
     @staticmethod
+    def _norm_conf_path(path: Path) -> str:
+        resolved = str(path.resolve())
+        return resolved.replace("\\", "/") if BinaryManager.is_windows() else resolved
+
+    @classmethod
     def _build_base_conf_lines(
+        cls,
         data_dir: Path,
         config: DatabaseConfig,
         socket_path: Path | None,
@@ -671,9 +678,11 @@ class RedisEngine:
             tls_protocols = " ".join(p.strip() for p in tls_bundle.tls_version.split(",") if p.strip())
             lines.append("port 0")
             lines.append(f"tls-port {config.port}")
-            lines.append(f'tls-ca-cert-file "{escape_redis_conf_string(str(tls_bundle.ca_path.resolve()))}"')
-            lines.append(f'tls-cert-file "{escape_redis_conf_string(str(tls_bundle.server_cert_path.resolve()))}"')
-            lines.append(f'tls-key-file "{escape_redis_conf_string(str(tls_bundle.server_key_path.resolve()))}"')
+            lines.append(f'tls-ca-cert-file "{escape_redis_conf_string(cls._norm_conf_path(tls_bundle.ca_path))}"')
+            lines.append(
+                f'tls-cert-file "{escape_redis_conf_string(cls._norm_conf_path(tls_bundle.server_cert_path))}"'
+            )
+            lines.append(f'tls-key-file "{escape_redis_conf_string(cls._norm_conf_path(tls_bundle.server_key_path))}"')
             if tls_protocols:
                 lines.append(f'tls-protocols "{escape_redis_conf_string(tls_protocols)}"')
             lines.append(f"tls-auth-clients {'yes' if config.require_x509 else 'no'}")
@@ -687,9 +696,9 @@ class RedisEngine:
         pid_file = data_dir / "redis.pid"
         lines.extend(
             [
-                f'dir "{escape_redis_conf_string(str(data_dir.resolve()))}"',
+                f'dir "{escape_redis_conf_string(cls._norm_conf_path(data_dir))}"',
                 'dbfilename "dump.rdb"',
-                f'pidfile "{escape_redis_conf_string(str(pid_file.resolve()))}"',
+                f'pidfile "{escape_redis_conf_string(cls._norm_conf_path(pid_file))}"',
                 "save 3600 1",
                 "save 300 100",
                 "save 60 10000",
@@ -716,8 +725,8 @@ class RedisEngine:
             tls_bundle=tls_bundle,
             allow_unprotected_wildcard=False,
         )
-        lines.append("# Authentication credentials are supplied in-memory via stdin by Database Creator")
-        if major_version >= 6:
+        lines.append("# Authentication credentials are supplied in-memory by Database Creator")
+        if major_version >= 6 and not BinaryManager.is_windows():
             lines.append("user default off resetpass")
 
         content = "\n".join(lines) + "\n"
@@ -810,13 +819,20 @@ class RedisEngine:
             return raw_sock
 
         try:
+            has_custom_tls = bool(config.ssl_ca.strip() or config.ssl_cert.strip() or config.ssl_key.strip())
             ca_path: Path | None = override_ca_path
             if ca_path is None and tls_bundle is not None:
                 ca_path = tls_bundle.ca_path
             if ca_path is None and config.ssl_ca.strip():
                 ca_path = Path(config.ssl_ca).resolve()
+            if ca_path is None and tls_bundle is None and not has_custom_tls:
+                managed_ca = Path("certs") / "ca.pem"
+                if managed_ca.is_file() and not managed_ca.is_symlink():
+                    ca_path = managed_ca.resolve()
             ca_file = str(ca_path) if ca_path is not None else None
             ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
+            if hasattr(ssl, "VERIFY_X509_STRICT"):
+                ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             if "tlsv1.2" not in (config.tls_version or "").lower():
                 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -836,6 +852,11 @@ class RedisEngine:
             ):
                 client_cert = tls_bundle.server_cert_path
                 client_key = tls_bundle.server_key_path
+            elif config.require_x509 and tls_bundle is None and not has_custom_tls:
+                shared_dir = Path("certs") / "client"
+                sc, sk = shared_dir / "client-cert.pem", shared_dir / "client-key.pem"
+                if sc.is_file() and sk.is_file() and not sc.is_symlink() and not sk.is_symlink():
+                    client_cert, client_key = sc.resolve(), sk.resolve()
             if client_cert is not None and client_key is not None:
                 if client_cert.is_file() and client_key.is_file():
                     ctx.load_cert_chain(certfile=str(client_cert), keyfile=str(client_key))
@@ -864,6 +885,63 @@ class RedisEngine:
             kind, val = reader.read_value()
             if kind == "-":
                 raise RuntimeError(f"Redis/Valkey AUTH failed: {val}")
+
+    @classmethod
+    def apply_runtime_auth(
+        cls,
+        db_name: str,
+        config: DatabaseConfig,
+        major_version: int,
+        tls_bundle: TlsBundle | None = None,
+        override_ca_path: Path | None = None,
+    ) -> None:
+        username = (config.username or "default").strip() or "default"
+        password = config.password or ""
+        is_default_user = username.lower() == "default"
+        raw_ip = (config.ip or "127.0.0.1").strip()
+        if raw_ip.startswith("[") and raw_ip.endswith("]") and len(raw_ip) > 2:
+            raw_ip = raw_ip[1:-1].strip()
+        is_loopback = raw_ip.lower() in ("", "localhost", "127.0.0.1", "::1") or raw_ip.startswith("127.")
+
+        if major_version >= 6 and not is_default_user and not _SAFE_ACL_USER_RE.fullmatch(username):
+            raise ValueError(f"Invalid Redis/Valkey ACL username: '{username}'")
+
+        sock = cls._open_connection(
+            db_name, config, timeout=5.0, tls_bundle=tls_bundle, override_ca_path=override_ca_path
+        )
+        try:
+            reader = _RespReader(sock)
+
+            def _cmd(*parts: str) -> None:
+                sock.sendall(_encode_resp_command(*parts))
+                kind, val = reader.read_value()
+                if kind == "-":
+                    raise RuntimeError(f"Redis runtime auth command {parts[0]} failed: {val}")
+
+            if major_version >= 6:
+                auth_token = f">{password}" if password else "nopass"
+                if is_default_user:
+                    _cmd("ACL", "SETUSER", "default", "on", "resetpass", auth_token, "~*", "+@all")
+                else:
+                    _cmd("ACL", "SETUSER", username, "on", "resetpass", auth_token, "~*", "+@all")
+                    _cmd("ACL", "SETUSER", "default", "off", "resetpass")
+            else:
+                if not is_default_user:
+                    print(
+                        f"[RedisEngine] WARNING: Redis {major_version}.x does not support ACL users; "
+                        f"falling back to single 'requirepass' password (username '{username}' ignored).",
+                        file=sys.stderr,
+                    )
+                if password:
+                    _cmd("CONFIG", "SET", "requirepass", password)
+
+            if not password and not is_loopback:
+                _cmd("CONFIG", "SET", "protected-mode", "no")
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     @classmethod
     def send_command(

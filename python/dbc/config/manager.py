@@ -14,7 +14,7 @@ else:
 
 from dbc.core.security import secure_path
 
-SUPPORTED_ENGINES = ("mariadb", "redis", "valkey")
+SUPPORTED_ENGINES = ("mariadb", "postgresql", "redis", "valkey")
 
 
 def normalize_engine(raw: str | None) -> str:
@@ -25,6 +25,8 @@ def normalize_engine(raw: str | None) -> str:
         return "mariadb"
     if norm == "mysql":
         return "mariadb"
+    if norm in ("postgres", "pgsql"):
+        return "postgresql"
     if norm in SUPPORTED_ENGINES:
         return norm
     raise ValueError(
@@ -92,12 +94,16 @@ class DatabaseConfig:
         ssl_cert: str = "",
         ssl_key: str = "",
     ) -> None:
-        is_redis = isinstance(engine, str) and engine.strip().lower() in ("redis", "valkey")
+        raw_eng = engine.strip().lower() if isinstance(engine, str) else ""
+        is_redis = raw_eng in ("redis", "valkey")
+        is_pg = raw_eng in ("postgresql", "postgres", "pgsql")
+        default_port = 6379 if is_redis else (5432 if is_pg else 3306)
+        default_user = "default" if is_redis else ("postgres" if is_pg else "root")
         self.engine = engine
         self.ip = ip
-        self.port = (6379 if is_redis else 3306) if port is None else port
+        self.port = default_port if port is None else port
         self.username = (
-            ("default" if is_redis else "root")
+            default_user
             if (username is None or not str(username).strip())
             else username
         )
@@ -119,12 +125,20 @@ class DatabaseConfig:
     def is_redis_family(self) -> bool:
         return normalize_engine(self.engine) in ("redis", "valkey")
 
+    def is_postgres(self) -> bool:
+        return normalize_engine(self.engine) == "postgresql"
+
+    def is_mariadb(self) -> bool:
+        return normalize_engine(self.engine) == "mariadb"
+
     def display_engine(self) -> str:
         norm = normalize_engine(self.engine)
         if norm == "redis":
             return "Redis"
         if norm == "valkey":
             return "Valkey"
+        if norm == "postgresql":
+            return "PostgreSQL"
         return "MariaDB"
 
     def copy(self) -> "DatabaseConfig":
@@ -557,8 +571,9 @@ class ConfigManager:
                     raw_engine = db_val.get("type")
                 engine = normalize_engine(raw_engine)
                 is_redis = engine in ("redis", "valkey")
-                default_port = 6379 if is_redis else 3306
-                default_username = "default" if is_redis else "root"
+                is_pg = engine == "postgresql"
+                default_port = 6379 if is_redis else (5432 if is_pg else 3306)
+                default_username = "default" if is_redis else ("postgres" if is_pg else "root")
                 raw_port = db_val.get("port")
                 db_port = int(raw_port) if raw_port is not None else default_port
                 if not (1 <= db_port <= 65535):

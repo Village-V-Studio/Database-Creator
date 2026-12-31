@@ -2,12 +2,14 @@ package com.villagev.studio.dbc.core;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import net.lingala.zip4j.ZipFile;
@@ -111,7 +113,11 @@ public class RedisEngineTest {
         assertFalse(text.contains(secretPw), "Plaintext password must never appear in on-disk redis.conf");
         assertFalse(text.contains("app_cache"), "ACL username must not appear in on-disk redis.conf");
         assertFalse(text.contains("requirepass"), "requirepass must never appear in on-disk redis.conf");
-        assertTrue(text.contains("user default off resetpass"));
+        if (BinaryManager.isWindows()) {
+            assertFalse(text.contains("user default off resetpass"));
+        } else {
+            assertTrue(text.contains("user default off resetpass"));
+        }
         assertTrue(text.contains("port 0"));
         assertTrue(text.contains("tls-port 6399"));
         assertTrue(text.contains("tls-protocols \"TLSv1.2 TLSv1.3\""));
@@ -144,7 +150,11 @@ public class RedisEngineTest {
         RedisEngine.writeRedisConf(rootConf, tempDir.resolve("data"), rootCfg, null, null, 6);
         String rootDisk = Files.readString(rootConf, StandardCharsets.UTF_8);
         assertFalse(rootDisk.contains(secretPw));
-        assertTrue(rootDisk.contains("user default off resetpass"));
+        if (BinaryManager.isWindows()) {
+            assertFalse(rootDisk.contains("user default off resetpass"));
+        } else {
+            assertTrue(rootDisk.contains("user default off resetpass"));
+        }
         StringBuilder rootRuntime = new StringBuilder();
         RedisEngine.writeRuntimeRedisConf(rootRuntime, tempDir.resolve("data"), rootCfg, null, null, 6);
         assertTrue(rootRuntime.toString().contains("user default off resetpass"));
@@ -166,6 +176,7 @@ public class RedisEngineTest {
                 BinaryManager.isWindows() ? "java.exe" : "java").toString();
         String cp = System.getProperty("java.class.path");
 
+        Path runnerLog = tempDir.resolve("e2e_runner.log");
         ProcessBuilder pb = new ProcessBuilder(
                 javaBin,
                 "-cp", cp,
@@ -174,18 +185,67 @@ public class RedisEngineTest {
                 String.valueOf(freePort));
         pb.directory(tempDir.toFile());
         pb.redirectErrorStream(true);
-        Process p = pb.start();
-        byte[] output = p.getInputStream().readAllBytes();
-        boolean finished = p.waitFor(90, TimeUnit.SECONDS);
-        if (!finished) {
-            p.destroyForcibly();
-            fail("Redis E2E runner timed out");
+        pb.redirectOutput(runnerLog.toFile());
+        try {
+            Process p = pb.start();
+            try {
+                p.getOutputStream().close();
+            } catch (Exception ignored) {
+            }
+            boolean finished = p.waitFor(90, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                p.waitFor(5, TimeUnit.SECONDS);
+                String logTxt = Files.exists(runnerLog) ? Files.readString(runnerLog, StandardCharsets.UTF_8) : "";
+                fail("Redis E2E runner timed out:\n" + logTxt);
+            }
+            String logTxt = Files.exists(runnerLog) ? Files.readString(runnerLog, StandardCharsets.UTF_8) : "";
+            assertEquals(0, p.exitValue(), "Redis E2E runner failed:\n" + logTxt);
+        } finally {
+            deleteDirectoryContentsWithRetry(tempDir);
         }
-        assertEquals(0, p.exitValue(),
-                "Redis E2E runner failed:\n" + new String(output, StandardCharsets.UTF_8));
+    }
+
+    static void deleteDirectoryContentsWithRetry(Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        for (int attempt = 0; attempt < 25; attempt++) {
+            boolean failed = false;
+            try (var stream = Files.walk(dir)) {
+                List<Path> paths = stream.sorted(Comparator.reverseOrder()).toList();
+                for (Path path : paths) {
+                    if (path.equals(dir)) {
+                        continue;
+                    }
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException e) {
+                        failed = true;
+                    }
+                }
+            } catch (IOException e) {
+                failed = true;
+            }
+            if (!failed) {
+                return;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     public static class RedisE2ERunner {
+        private static int allocFreePort() throws Exception {
+            try (ServerSocket ss = new ServerSocket(0)) {
+                return ss.getLocalPort();
+            }
+        }
+
         public static void main(String[] args) throws Exception {
             Path workDir = Path.of(args[0]);
             int freePort = Integer.parseInt(args[1]);
@@ -208,7 +268,7 @@ public class RedisEngineTest {
                 Files.createDirectories(workDir.resolve("databases/maria_data/mysql"));
                 DatabaseConfig asRedis = new DatabaseConfig();
                 asRedis.setEngine("redis");
-                asRedis.setPort(freePort + 1);
+                asRedis.setPort(allocFreePort());
                 if (dm.startDatabase("maria_data", asRedis)) {
                     throw new AssertionError("Should refuse starting Redis over MariaDB mysql/ directory");
                 }
@@ -216,7 +276,7 @@ public class RedisEngineTest {
                 Files.write(workDir.resolve("databases/redis_data/dump.rdb"), "REDIS0009".getBytes(StandardCharsets.US_ASCII));
                 DatabaseConfig asMaria = new DatabaseConfig();
                 asMaria.setEngine("mariadb");
-                asMaria.setPort(freePort + 2);
+                asMaria.setPort(allocFreePort());
                 if (dm.startDatabase("redis_data", asMaria)) {
                     throw new AssertionError("Should refuse starting MariaDB over Redis dump.rdb directory");
                 }
@@ -239,7 +299,8 @@ public class RedisEngineTest {
                 try {
                     RedisEngine.sendCommand("", wrongCfg, 3000, null, null, true, "PING");
                 } catch (Exception e) {
-                    wrongRejected = e.getMessage() != null && e.getMessage().toUpperCase().contains("WRONGPASS");
+                    String upper = e.getMessage() != null ? e.getMessage().toUpperCase(java.util.Locale.ROOT) : "";
+                    wrongRejected = upper.contains("WRONGPASS") || upper.contains("INVALID PASSWORD");
                 }
                 if (!wrongRejected) {
                     throw new AssertionError("Expected WRONGPASS error for bad password");
@@ -308,58 +369,60 @@ public class RedisEngineTest {
                 dm.stopDatabase("cache");
 
                 // Live TLS 1.3 + mTLS test when the resolved binary supports TLS
-                java.io.File redisBinDir = workDir.resolve("redis_binaries").toFile();
-                java.io.File serverExe = RedisEngine.findServerExe(redisBinDir, "redis");
-                RedisEngine.ServerCapabilities caps = RedisEngine.detectServerCapabilities(serverExe, redisBinDir);
-                if (!BinaryManager.isWindows() && caps.supportsTls()) {
-                    DatabaseConfig tlsCfg = new DatabaseConfig();
-                    tlsCfg.setEngine("redis");
-                    tlsCfg.setIp("127.0.0.1");
-                    tlsCfg.setPort(freePort);
-                    tlsCfg.setUsername("tls_cache");
-                    tlsCfg.setPassword("RedisMtlsPass!2026".toCharArray());
-                    tlsCfg.setSsl(true);
-                    tlsCfg.setTlsVersion("TLSv1.3");
-                    tlsCfg.setRequireX509(true);
+                if (!BinaryManager.isWindows()) {
+                    java.io.File redisBinDir = workDir.resolve("redis_binaries").toFile();
+                    java.io.File serverExe = RedisEngine.findServerExe(redisBinDir, "redis");
+                    RedisEngine.ServerCapabilities caps = RedisEngine.detectServerCapabilities(serverExe, redisBinDir);
+                    if (caps.supportsTls()) {
+                        DatabaseConfig tlsCfg = new DatabaseConfig();
+                        tlsCfg.setEngine("redis");
+                        tlsCfg.setIp("127.0.0.1");
+                        tlsCfg.setPort(freePort);
+                        tlsCfg.setUsername("tls_cache");
+                        tlsCfg.setPassword("RedisMtlsPass!2026".toCharArray());
+                        tlsCfg.setSsl(true);
+                        tlsCfg.setTlsVersion("TLSv1.3");
+                        tlsCfg.setRequireX509(true);
 
-                    if (!dm.startDatabase("cache_tls", tlsCfg)) {
-                        throw new AssertionError("Failed to start TLS 1.3 + mTLS Redis instance");
-                    }
-                    TlsManager.TlsBundle tlsBundle = dm.getActiveTlsBundle("cache_tls");
-                    if (tlsBundle == null) {
-                        throw new AssertionError("Expected active TLS bundle for cache_tls");
-                    }
+                        if (!dm.startDatabase("cache_tls", tlsCfg)) {
+                            throw new AssertionError("Failed to start TLS 1.3 + mTLS Redis instance");
+                        }
+                        TlsManager.TlsBundle tlsBundle = dm.getActiveTlsBundle("cache_tls");
+                        if (tlsBundle == null) {
+                            throw new AssertionError("Expected active TLS bundle for cache_tls");
+                        }
 
-                    // TLS without client cert must be rejected over TCP
-                    TlsManager.TlsBundle noClientBundle = new TlsManager.TlsBundle(
-                            tlsBundle.caPath(),
-                            tlsBundle.serverCertPath(),
-                            tlsBundle.serverKeyPath(),
-                            null,
-                            null,
-                            "TLSv1.3",
-                            false);
-                    if (RedisEngine.ping("", tlsCfg, noClientBundle, null)) {
-                        throw new AssertionError("Redis mTLS accepted TCP connection without client certificate");
-                    }
+                        // TLS without client cert must be rejected over TCP
+                        TlsManager.TlsBundle noClientBundle = new TlsManager.TlsBundle(
+                                tlsBundle.caPath(),
+                                tlsBundle.serverCertPath(),
+                                tlsBundle.serverKeyPath(),
+                                null,
+                                null,
+                                "TLSv1.3",
+                                false);
+                        if (RedisEngine.ping("", tlsCfg, noClientBundle, null)) {
+                            throw new AssertionError("Redis mTLS accepted TCP connection without client certificate");
+                        }
 
-                    // mTLS with client cert succeeds over TCP
-                    RedisEngine.RespReply tlsSet = RedisEngine.sendCommand(
-                            "", tlsCfg, 5000, tlsBundle, null, true, "SET", "tls_k", "tls_v");
-                    if (tlsSet.type() != '+' || !"OK".equals(tlsSet.value())) {
-                        throw new AssertionError("Redis mTLS SET failed: " + tlsSet);
-                    }
-                    RedisEngine.RespReply tlsGet = RedisEngine.sendCommand(
-                            "", tlsCfg, 5000, tlsBundle, null, true, "GET", "tls_k");
-                    if (tlsGet.type() != '$' || !"tls_v".equals(tlsGet.value())) {
-                        throw new AssertionError("Redis mTLS GET failed: " + tlsGet);
-                    }
-                    if (!bm.runBackup("cache_tls", tlsCfg, appCfg, true)) {
-                        throw new AssertionError("Redis mTLS backup failed");
-                    }
-                    dm.stopDatabase("cache_tls");
-                    if (dm.isRunning("cache_tls")) {
-                        throw new AssertionError("cache_tls should be stopped");
+                        // mTLS with client cert succeeds over TCP
+                        RedisEngine.RespReply tlsSet = RedisEngine.sendCommand(
+                                "", tlsCfg, 5000, tlsBundle, null, true, "SET", "tls_k", "tls_v");
+                        if (tlsSet.type() != '+' || !"OK".equals(tlsSet.value())) {
+                            throw new AssertionError("Redis mTLS SET failed: " + tlsSet);
+                        }
+                        RedisEngine.RespReply tlsGet = RedisEngine.sendCommand(
+                                "", tlsCfg, 5000, tlsBundle, null, true, "GET", "tls_k");
+                        if (tlsGet.type() != '$' || !"tls_v".equals(tlsGet.value())) {
+                            throw new AssertionError("Redis mTLS GET failed: " + tlsGet);
+                        }
+                        if (!bm.runBackup("cache_tls", tlsCfg, appCfg, true)) {
+                            throw new AssertionError("Redis mTLS backup failed");
+                        }
+                        dm.stopDatabase("cache_tls");
+                        if (dm.isRunning("cache_tls")) {
+                            throw new AssertionError("cache_tls should be stopped");
+                        }
                     }
                 }
             } finally {

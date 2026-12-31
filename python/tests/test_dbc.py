@@ -49,6 +49,27 @@ def _prompt_feeder(values: list[str]):
     return _next
 
 
+def _cleanup_dir_contents_with_retry(root: Path) -> None:
+    import shutil
+    import time
+
+    if not root.exists():
+        return
+    for _ in range(25):
+        failed = False
+        for child in list(root.iterdir()):
+            try:
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    shutil.rmtree(child)
+            except OSError:
+                failed = True
+        if not failed:
+            return
+        time.sleep(0.2)
+
+
 def _decrypt_winzip_aes256_zip(zip_path: Path, password: str) -> bytes:
     with zipfile.ZipFile(zip_path, "r") as zf:
         info = zf.infolist()[0]
@@ -785,11 +806,12 @@ class TestDBC(unittest.TestCase):
         import time
         from dbc.core.scheduler import Scheduler
 
-        def _fake_dump_run(cmd, *, stdout=None, **kwargs):
-            if stdout is not None:
+        def _fake_dump_run(cmd: Any, *, stdout: Any = None, **kwargs: Any) -> Any:
+            if stdout is not None and hasattr(stdout, "write"):
                 stdout.write(b"SELECT 1;\n")
                 stdout.flush()
-            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            empty: Any = "" if kwargs.get("text") else b""
+            return subprocess.CompletedProcess(cmd, 0, empty, empty)
 
         orig_cwd = Path.cwd()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1123,7 +1145,10 @@ class TestDBC(unittest.TestCase):
             self.assertNotIn(secret_pw, text)
             self.assertNotIn("app_cache", text)
             self.assertNotIn("requirepass", text)
-            self.assertIn("user default off resetpass", text)
+            if os.name == "nt":
+                self.assertNotIn("user default off resetpass", text)
+            else:
+                self.assertIn("user default off resetpass", text)
             self.assertIn("port 0", text)
             self.assertIn("tls-port 6399", text)
             self.assertIn('tls-protocols "TLSv1.2 TLSv1.3"', text)
@@ -1152,7 +1177,10 @@ class TestDBC(unittest.TestCase):
             RedisEngine.write_redis_conf(root_conf, tp / "data", root_cfg, None, None, major_version=6)
             root_disk = root_conf.read_text(encoding="utf-8")
             self.assertNotIn(secret_pw, root_disk)
-            self.assertIn("user default off resetpass", root_disk)
+            if os.name == "nt":
+                self.assertNotIn("user default off resetpass", root_disk)
+            else:
+                self.assertIn("user default off resetpass", root_disk)
             root_runtime = RedisEngine.build_runtime_conf_bytes(
                 tp / "data", root_cfg, None, None, major_version=6
             ).decode("utf-8")
@@ -1229,7 +1257,11 @@ class TestDBC(unittest.TestCase):
                 wrong_cfg.password = "WrongPassword!"
                 with self.assertRaises(RuntimeError) as ctx:
                     RedisEngine.send_command("", wrong_cfg, "PING", authenticate=True)
-                self.assertIn("WRONGPASS", str(ctx.exception).upper())
+                err_upper = str(ctx.exception).upper()
+                self.assertTrue(
+                    any(tok in err_upper for tok in ("WRONGPASS", "INVALID PASSWORD")),
+                    str(ctx.exception),
+                )
 
                 # Right auth SET/GET
                 self.assertEqual(("+", "OK"), RedisEngine.send_command("", db_cfg, "SET", "dbc_key", "hello_val"))
@@ -1256,51 +1288,255 @@ class TestDBC(unittest.TestCase):
                 dm.stop_database("cache")
 
                 # Live TLS 1.3 + mTLS test when the resolved binary supports TLS
-                server_exe = RedisEngine.find_server_exe(bin_dir, "redis")
-                caps = RedisEngine.detect_server_capabilities(server_exe, bin_dir)
-                if not BinaryManager.is_windows() and caps.supports_tls:
-                    tls_cfg = DatabaseConfig(
-                        engine="redis",
-                        ip="127.0.0.1",
-                        port=free_port,
-                        username="tls_cache",
-                        password="RedisMtlsPass!2026",
-                        ssl=True,
-                        tls_version="TLSv1.3",
-                        require_x509=True,
-                    )
-                    self.assertTrue(dm.start_database("cache_tls", tls_cfg))
-                    tls_bundle = dm.get_active_tls_bundle("cache_tls")
-                    assert tls_bundle is not None
+                if not BinaryManager.is_windows():
+                    server_exe = RedisEngine.find_server_exe(bin_dir, "redis")
+                    caps = RedisEngine.detect_server_capabilities(server_exe, bin_dir)
+                    if caps.supports_tls:
+                        tls_cfg = DatabaseConfig(
+                            engine="redis",
+                            ip="127.0.0.1",
+                            port=free_port,
+                            username="tls_cache",
+                            password="RedisMtlsPass!2026",
+                            ssl=True,
+                            tls_version="TLSv1.3",
+                            require_x509=True,
+                        )
+                        self.assertTrue(dm.start_database("cache_tls", tls_cfg))
+                        tls_bundle = dm.get_active_tls_bundle("cache_tls")
+                        assert tls_bundle is not None
 
-                    # TLS without client cert must be rejected over TCP
-                    no_cert_bundle = type(tls_bundle)(
-                        tls_bundle.ca_path,
-                        tls_bundle.server_cert_path,
-                        tls_bundle.server_key_path,
-                        None,
-                        None,
-                        "TLSv1.3",
-                        False,
-                    )
-                    self.assertFalse(RedisEngine.ping("", tls_cfg, tls_bundle=no_cert_bundle))
+                        # TLS without client cert must be rejected over TCP
+                        no_cert_bundle = type(tls_bundle)(
+                            tls_bundle.ca_path,
+                            tls_bundle.server_cert_path,
+                            tls_bundle.server_key_path,
+                            None,
+                            None,
+                            "TLSv1.3",
+                            False,
+                        )
+                        self.assertFalse(RedisEngine.ping("", tls_cfg, tls_bundle=no_cert_bundle))
 
-                    # mTLS with client cert succeeds over TCP
-                    self.assertEqual(
-                        ("+", "OK"),
-                        RedisEngine.send_command("", tls_cfg, "SET", "tls_k", "tls_v", tls_bundle=tls_bundle),
-                    )
-                    self.assertEqual(
-                        ("$", "tls_v"),
-                        RedisEngine.send_command("", tls_cfg, "GET", "tls_k", tls_bundle=tls_bundle),
-                    )
-                    self.assertTrue(bm.run_backup("cache_tls", tls_cfg, app_cfg, True))
-                    dm.stop_database("cache_tls")
-                    self.assertFalse(dm.is_running("cache_tls"))
+                        # mTLS with client cert succeeds over TCP
+                        self.assertEqual(
+                            ("+", "OK"),
+                            RedisEngine.send_command("", tls_cfg, "SET", "tls_k", "tls_v", tls_bundle=tls_bundle),
+                        )
+                        self.assertEqual(
+                            ("$", "tls_v"),
+                            RedisEngine.send_command("", tls_cfg, "GET", "tls_k", tls_bundle=tls_bundle),
+                        )
+                        self.assertTrue(bm.run_backup("cache_tls", tls_cfg, app_cfg, True))
+                        dm.stop_database("cache_tls")
+                        self.assertFalse(dm.is_running("cache_tls"))
             finally:
                 if dm is not None:
                     dm.stop_all()
                 os.chdir(orig_cwd)
+                _cleanup_dir_contents_with_retry(tp)
+
+    def test_postgres_config_hba_and_engine_mix_guards(self):
+        from dbc.config.manager import normalize_engine
+        from dbc.core.postgres_engine import PostgresEngine, _translate_pg_hba_host_entries
+        from dbc.core.tls_manager import TlsBundle
+
+        self.assertEqual("postgresql", normalize_engine("postgresql"))
+        self.assertEqual("postgresql", normalize_engine("postgres"))
+        self.assertEqual("postgresql", normalize_engine("PGSQL"))
+        self.assertEqual("PostgreSQL", DatabaseConfig(engine="postgres").display_engine())
+        pg_def = DatabaseConfig(engine="postgresql")
+        self.assertEqual(5432, pg_def.port)
+        self.assertEqual("postgres", pg_def.username)
+        self.assertTrue(pg_def.is_postgres())
+        self.assertFalse(pg_def.is_mariadb())
+        self.assertFalse(pg_def.is_redis_family())
+
+        toml_text = '[database.pg_alias]\nengine = "postgres"\n\n[database.pgsql_alias]\ntype = "pgsql"\n'
+        parsed = ConfigManager._parse_raw_toml(toml_text)
+        self.assertEqual("postgresql", parsed.databases["pg_alias"].engine)
+        self.assertEqual(5432, parsed.databases["pg_alias"].port)
+        self.assertEqual("postgres", parsed.databases["pg_alias"].username)
+        self.assertEqual("postgresql", parsed.databases["pgsql_alias"].engine)
+
+        self.assertEqual(["0.0.0.0/0", "::/0"], _translate_pg_hba_host_entries("%"))
+        self.assertEqual(["192.168.1.0/24"], _translate_pg_hba_host_entries("192.168.1.%"))
+        self.assertEqual(["10.0.0.5/32"], _translate_pg_hba_host_entries("10.0.0.5"))
+        self.assertEqual(["2001:db8::1/128"], _translate_pg_hba_host_entries("2001:db8::1"))
+        self.assertEqual(["10.20.0.0/16"], _translate_pg_hba_host_entries("10.20.0.0/16"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cfg = DatabaseConfig(
+                engine="postgresql",
+                ip="0.0.0.0",
+                port=5439,
+                username="app_pg",
+                password="SuperSecretPgPassword!99",
+                allowed_hosts="10.0.0.5,192.168.1.%",
+                ssl=True,
+                tls_version="TLSv1.3",
+                require_secure_transport=True,
+                require_x509=True,
+            )
+            bundle = TlsBundle(
+                ca_path=tp / "ca.pem",
+                server_cert_path=tp / "srv.pem",
+                server_key_path=tp / "srv.key",
+                client_cert_path=tp / "cli.pem",
+                client_key_path=tp / "cli.key",
+                tls_version="TLSv1.3",
+                custom_certs=False,
+            )
+            pg_conf = tp / "postgresql.conf"
+            hba_conf = tp / "pg_hba.conf"
+            PostgresEngine.write_postgresql_conf(pg_conf, cfg, tp / "run", bundle)
+            PostgresEngine.write_pg_hba_conf(hba_conf, cfg, has_password=True)
+            conf_txt = pg_conf.read_text(encoding="utf-8")
+            hba_txt = hba_conf.read_text(encoding="utf-8")
+            self.assertNotIn("SuperSecretPgPassword!99", conf_txt)
+            self.assertNotIn("SuperSecretPgPassword!99", hba_txt)
+            self.assertIn("listen_addresses = '*'", conf_txt)
+            self.assertIn("ssl = on", conf_txt)
+            self.assertIn("ssl_min_protocol_version = 'TLSv1.3'", conf_txt)
+            self.assertIn("hostnossl all all 0.0.0.0/0 reject", hba_txt)
+            self.assertIn("hostssl all all 10.0.0.5/32 scram-sha-256 clientcert=verify-ca", hba_txt)
+            self.assertIn("hostssl all all 192.168.1.0/24 scram-sha-256 clientcert=verify-ca", hba_txt)
+            if os.name != "nt":
+                self.assertEqual(0o600, pg_conf.stat().st_mode & 0o777)
+                self.assertEqual(0o600, hba_conf.stat().st_mode & 0o777)
+
+            lan_cfg = cfg.copy()
+            lan_cfg.ip = "192.168.1.50"
+            lan_hba = tp / "pg_hba_lan.conf"
+            PostgresEngine.write_pg_hba_conf(lan_hba, lan_cfg, has_password=True)
+            lan_hba_txt = lan_hba.read_text(encoding="utf-8")
+            self.assertIn(
+                "hostssl replication postgres 192.168.1.50/32 scram-sha-256 clientcert=verify-ca",
+                lan_hba_txt,
+            )
+
+            orig_cwd = Path.cwd()
+            dm = None
+            try:
+                os.chdir(tp)
+                app_cfg = AppConfig()
+                app_cfg.databases["pg_only"] = DatabaseConfig(engine="postgresql", port=15432)
+                dm = DatabaseManager(app_cfg)
+                (tp / "databases" / "pg_dir").mkdir(parents=True)
+                (tp / "databases" / "pg_dir" / "PG_VERSION").write_text("17\n", encoding="utf-8")
+                self.assertFalse(dm.start_database("pg_dir", DatabaseConfig(engine="mariadb", port=13391)))
+                self.assertFalse(dm.start_database("pg_dir", DatabaseConfig(engine="redis", port=16391)))
+                (tp / "databases" / "maria_dir" / "mysql").mkdir(parents=True)
+                self.assertFalse(dm.start_database("maria_dir", DatabaseConfig(engine="postgresql", port=15433)))
+                (tp / "databases" / "redis_dir").mkdir(parents=True)
+                (tp / "databases" / "redis_dir" / "dump.rdb").write_bytes(b"REDIS0009")
+                self.assertFalse(dm.start_database("redis_dir", DatabaseConfig(engine="postgresql", port=15434)))
+            finally:
+                if dm is not None:
+                    dm.stop_all()
+                os.chdir(orig_cwd)
+
+    def test_end_to_end_postgres_auth_tls_rotation_and_backup(self):
+        import socket
+        import struct
+        from dbc.core.postgres_engine import PostgresEngine, _recv_pg_msg
+
+        geteuid_fn = getattr(os, "geteuid", None)
+        if os.name != "nt" and callable(geteuid_fn) and geteuid_fn() == 0:
+            self.skipTest("PostgreSQL refuses to run as root (UID 0)")
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            bin_dir = tp / "postgres_binaries"
+            if not PostgresEngine.ensure_binaries(bin_dir):
+                self.skipTest("PostgreSQL binary unavailable (offline or unsupported platform)")
+
+            with socket.socket() as ss:
+                ss.bind(("127.0.0.1", 0))
+                free_port = ss.getsockname()[1]
+
+            def pg_query(cfg: DatabaseConfig, user: str, db: str, pw: str, sql: str, tls_b=None) -> list[bytes]:
+                sock = PostgresEngine._open_connection(
+                    config=cfg, user=user, database=db, password=pw, timeout=5.0, tls_bundle=tls_b
+                )
+                try:
+                    q = sql.encode("utf-8") + b"\x00"
+                    sock.sendall(b"Q" + struct.pack("!I", len(q) + 4) + q)
+                    rows: list[bytes] = []
+                    while True:
+                        t, pl = _recv_pg_msg(sock)
+                        if t == b"D":
+                            rows.append(pl)
+                        elif t == b"E":
+                            raise RuntimeError(pl.decode("utf-8", "replace"))
+                        elif t == b"Z":
+                            return rows
+                finally:
+                    try:
+                        sock.sendall(b"X" + struct.pack("!I", 4))
+                    except OSError:
+                        pass
+                    sock.close()
+
+            dm = None
+            try:
+                os.chdir(tp)
+                pw1 = "Pg\"Sec\\Pass!2026'Привіт"
+                pw2 = "PgRotated#2027!"
+                app_cfg = AppConfig(password="AesPgBackup!2026")
+                pg_cfg = DatabaseConfig(
+                    engine="postgresql",
+                    ip="127.0.0.1",
+                    port=free_port,
+                    username="app_u1",
+                    password=pw1,
+                    ssl=True,
+                    tls_version="TLSv1.3",
+                    require_x509=True,
+                )
+                app_cfg.databases["shop_pg"] = pg_cfg
+                dm = DatabaseManager(app_cfg)
+                bm = BackupManager(dm)
+                bad_pg = pg_cfg.copy()
+                bad_pg.username = "pg_reserved"
+                self.assertFalse(dm.start_database("shop_pg_bad", bad_pg))
+                self.assertTrue(dm.start_database("shop_pg", pg_cfg))
+                bundle = dm.get_active_tls_bundle("shop_pg")
+                assert bundle is not None
+
+                # Create table and insert UTF-8 row via app_u1
+                pg_query(
+                    pg_cfg,
+                    "app_u1",
+                    "shop_pg",
+                    pw1,
+                    "CREATE TABLE items (id INT, v TEXT); INSERT INTO items VALUES (1, 'Привіт PG!');",
+                    tls_b=bundle,
+                )
+
+                self.assertTrue(PostgresEngine.ping("shop_pg", pg_cfg, tls_bundle=bundle))
+                self.assertTrue(bm.run_backup("shop_pg", pg_cfg, app_cfg, True))
+                zips = list((tp / "backups").glob("shop_pg_*.zip"))
+                self.assertEqual(1, len(zips))
+
+                # Rotate username + password -> old username must be revoked
+                dm.stop_database("shop_pg")
+                pg_cfg2 = pg_cfg.copy()
+                pg_cfg2.username = "app_u2"
+                pg_cfg2.password = pw2
+                self.assertTrue(dm.start_database("shop_pg", pg_cfg2))
+                with self.assertRaises((RuntimeError, OSError)):
+                    pg_query(pg_cfg2, "app_u1", "shop_pg", pw1, "SELECT 1;", tls_b=bundle)
+                rows = pg_query(pg_cfg2, "app_u2", "shop_pg", pw2, "SELECT v FROM items WHERE id = 1;", tls_b=bundle)
+                self.assertTrue(any("Привіт PG!".encode("utf-8") in r for r in rows), rows)
+                dm.stop_database("shop_pg")
+            finally:
+                if dm is not None:
+                    dm.stop_all()
+                os.chdir(orig_cwd)
+                _cleanup_dir_contents_with_retry(tp)
 
 
 if __name__ == "__main__":

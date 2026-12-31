@@ -51,13 +51,17 @@ jobs:
           ruff check .
           pyright
 
-  verify-windows:
-    name: Pre-Release Windows Verification
+  verify-platforms:
+    name: Verify Java & Python (${{ matrix.os }})
     needs: verify-static
-    runs-on: windows-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout Repository
@@ -71,17 +75,17 @@ jobs:
           cache: maven
           cache-dependency-path: java/pom.xml
 
-      - name: Test Java on Windows
+      - name: Test Java (${{ matrix.os }})
         run: |
           cd java
-          mvn -B clean package
+          mvn -B clean test
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
-      - name: Test Python on Windows
+      - name: Test Python (${{ matrix.os }})
         run: |
           cd python
           python -m pip install --upgrade pip
@@ -91,7 +95,7 @@ jobs:
 
   build-and-release:
     name: Build & Publish Release
-    needs: [verify-static, verify-windows]
+    needs: [verify-static, verify-platforms]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -133,7 +137,7 @@ jobs:
             echo "## DBC Release ${TAG_NAME}"
             echo ""
             echo "### Included Distributions:"
-            echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries and automatic Redis/Valkey support)"
+            echo "- \`DBC.jar\` — **Java Edition** (Java 17+, includes bundled MariaDB binaries and automatic PostgreSQL/Redis/Valkey support)"
             echo "- \`DBC.pyz\` — **Python Edition** (Python 3.10+, universal cross-platform multi-engine ZipApp)"
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
@@ -151,7 +155,7 @@ jobs:
           PROJECT_VER: ${{ steps.project_version.outputs.version }}
         run: |
           cd java
-          mvn -B clean package -Drevision="$PROJECT_VER"
+          mvn -B clean package -DskipTests -Drevision="$PROJECT_VER"
           python3 -c 'import zipfile; names=set(zipfile.ZipFile("target/DBC.jar").namelist()); assert "LICENSE" in names and "VERSION" in names, "Missing LICENSE or VERSION in DBC.jar"'
           cp target/DBC.jar ../DBC.jar
 
@@ -166,7 +170,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -W error -m compileall -q -f dbc tests build_pyz.py
-          python -m unittest discover -s tests -v
           python build_pyz.py
           python -c 'import zipfile; z=zipfile.ZipFile("DBC.pyz"); names=set(z.namelist()); assert {"LICENSE", "VERSION", "__main__.py"}.issubset(names), "Missing LICENSE, VERSION, or __main__.py"'
           cp DBC.pyz ../DBC.pyz

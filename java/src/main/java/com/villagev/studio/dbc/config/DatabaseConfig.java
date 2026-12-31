@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Locale;
 
 public class DatabaseConfig {
-    public static final List<String> SUPPORTED_ENGINES = List.of("mariadb", "redis", "valkey");
+    public static final List<String> SUPPORTED_ENGINES = List.of("mariadb", "postgresql", "redis", "valkey");
 
     @JsonAlias("type")
     private String engine = "mariadb";
@@ -63,6 +63,9 @@ public class DatabaseConfig {
         if ("mysql".equals(norm)) {
             return "mariadb";
         }
+        if ("postgres".equals(norm) || "pgsql".equals(norm)) {
+            return "postgresql";
+        }
         if (SUPPORTED_ENGINES.contains(norm)) {
             return norm;
         }
@@ -83,10 +86,19 @@ public class DatabaseConfig {
         return "redis".equals(norm) || "valkey".equals(norm);
     }
 
+    public boolean isPostgres() {
+        return "postgresql".equals(getEngine());
+    }
+
+    public boolean isMariaDb() {
+        return "mariadb".equals(getEngine());
+    }
+
     public String displayEngine() {
         return switch (getEngine()) {
             case "redis" -> "Redis";
             case "valkey" -> "Valkey";
+            case "postgresql" -> "PostgreSQL";
             default -> "MariaDB";
         };
     }
@@ -103,7 +115,10 @@ public class DatabaseConfig {
         if (portExplicitlySet && port > 0 && port <= 65535) {
             return port;
         }
-        return isRedisFamily() ? 6379 : 3306;
+        if (isRedisFamily()) {
+            return 6379;
+        }
+        return isPostgres() ? 5432 : 3306;
     }
 
     public void setPort(int port) {
@@ -112,7 +127,7 @@ public class DatabaseConfig {
             this.portExplicitlySet = true;
         } else {
             this.portExplicitlySet = false;
-            this.port = isRedisFamily() ? 6379 : 3306;
+            this.port = isRedisFamily() ? 6379 : (isPostgres() ? 5432 : 3306);
         }
     }
 
@@ -120,7 +135,10 @@ public class DatabaseConfig {
         if (usernameExplicitlySet && username != null && !username.isBlank()) {
             return username;
         }
-        return isRedisFamily() ? "default" : "root";
+        if (isRedisFamily()) {
+            return "default";
+        }
+        return isPostgres() ? "postgres" : "root";
     }
 
     public void setUsername(String username) {
@@ -129,7 +147,7 @@ public class DatabaseConfig {
             this.usernameExplicitlySet = true;
         } else {
             this.usernameExplicitlySet = false;
-            this.username = isRedisFamily() ? "default" : "root";
+            this.username = isRedisFamily() ? "default" : (isPostgres() ? "postgres" : "root");
         }
     }
 

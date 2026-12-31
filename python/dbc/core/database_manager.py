@@ -16,6 +16,7 @@ from typing import Any, Dict
 from dbc.config.manager import AppConfig, DatabaseConfig
 from dbc.core.binary_manager import BinaryManager
 from dbc.core.log_manager import LogManager
+from dbc.core.postgres_engine import PostgresEngine
 from dbc.core.redis_engine import RedisEngine
 from dbc.core.security import (
     escape_sql_literal,
@@ -40,6 +41,7 @@ class DatabaseManager:
 
     def __init__(self, app_config: AppConfig | None = None):
         self.active_processes: Dict[str, subprocess.Popen] = {}
+        self.active_pg_pids: Dict[str, int] = {}
         self.active_configs: Dict[str, DatabaseConfig] = {}
         self.active_ca_paths: Dict[str, Path] = {}
         self.active_tls_bundles: Dict[str, TlsBundle] = {}
@@ -50,10 +52,11 @@ class DatabaseManager:
         self.tls_manager = TlsManager(certs_dir=Path("certs"), databases_dir=self.databases_dir)
         self.binaries_dir = BinaryManager.resolve_binaries_dir(Path("mariaDB_binaries"))
         self.redis_binaries_dir: Path | None = None
+        self.postgres_binaries_dir: Path | None = None
         should_ensure_mariadb = (
             app_config is None
             or not app_config.databases
-            or any(not db.is_redis_family() for db in app_config.databases.values())
+            or any(db.is_mariadb() for db in app_config.databases.values())
         )
         if should_ensure_mariadb:
             BinaryManager.ensure_binaries(self.binaries_dir)
@@ -86,6 +89,12 @@ class DatabaseManager:
             if self.redis_binaries_dir is None:
                 self.redis_binaries_dir = RedisEngine.resolve_binaries_dir(Path("redis_binaries"))
             return self.redis_binaries_dir
+
+    def get_postgres_binaries_dir(self) -> Path:
+        with self._map_lock:
+            if self.postgres_binaries_dir is None:
+                self.postgres_binaries_dir = PostgresEngine.resolve_binaries_dir(Path("postgres_binaries"))
+            return self.postgres_binaries_dir
 
     def _resolve_tls_file_paths(self, name: str, cfg: DatabaseConfig) -> tuple[Path, Path, Path]:
         if cfg.ssl_ca.strip() or cfg.ssl_cert.strip() or cfg.ssl_key.strip():
@@ -180,14 +189,15 @@ class DatabaseManager:
             for sub in self.databases_dir.iterdir():
                 if sub.is_symlink() or not sub.is_dir():
                     continue
-                for fname in ("redis.pid", "mysql.pid"):
+                for fname in ("redis.pid", "mysql.pid", "postmaster.pid"):
                     pf = sub / fname
                     if pf.is_symlink() or not pf.is_file():
                         continue
                     try:
                         raw = pf.read_text(encoding="utf-8").strip()
-                        if raw.isdigit():
-                            pid = int(raw)
+                        first_line = raw.splitlines()[0].strip() if raw else ""
+                        if first_line.isdigit():
+                            pid = int(first_line)
                             if pid > 1 and pid != my_pid:
                                 pid_files[pid] = pf
                     except OSError:
@@ -209,6 +219,7 @@ class DatabaseManager:
         target_marker = str(self.databases_dir.resolve())
         bin_marker = str(self.binaries_dir.resolve())
         redis_bin_marker = str(Path("redis_binaries").resolve())
+        postgres_bin_marker = str(Path("postgres_binaries").resolve())
         pid_files = self._collect_pid_files()
         LogManager.debug(f"Scanning for orphaned database processes matching: {target_marker}")
         try:
@@ -216,6 +227,7 @@ class DatabaseManager:
                 safe_marker = target_marker.replace("'", "''")
                 safe_maria_bin = f"{bin_marker}\\".replace("'", "''")
                 safe_redis_bin = f"{redis_bin_marker}\\".replace("'", "''")
+                safe_pg_bin = f"{postgres_bin_marker}\\".replace("'", "''")
                 pid_cond = ""
                 if pid_files:
                     pid_list = ",".join(str(p) for p in pid_files)
@@ -223,11 +235,13 @@ class DatabaseManager:
                 ps_cmd = (
                     "Get-CimInstance Win32_Process | Where-Object { "
                     "($_.Name -like 'mysqld*' -or $_.Name -like 'mariadbd*' "
-                    "-or $_.Name -like 'redis-server*' -or $_.Name -like 'valkey-server*') -and ("
+                    "-or $_.Name -like 'redis-server*' -or $_.Name -like 'valkey-server*' "
+                    "-or $_.Name -like 'postgres*') -and ("
                     f"($_.CommandLine -and ($_.CommandLine.Contains('{safe_marker}\\') "
                     f"-or $_.CommandLine.Contains('{safe_marker} ') -or $_.CommandLine.EndsWith('{safe_marker}'))) "
                     f"-or ($_.ExecutablePath -and ($_.ExecutablePath.StartsWith('{safe_maria_bin}', [System.StringComparison]::OrdinalIgnoreCase) "
-                    f"-or $_.ExecutablePath.StartsWith('{safe_redis_bin}', [System.StringComparison]::OrdinalIgnoreCase)))"
+                    f"-or $_.ExecutablePath.StartsWith('{safe_redis_bin}', [System.StringComparison]::OrdinalIgnoreCase) "
+                    f"-or $_.ExecutablePath.StartsWith('{safe_pg_bin}', [System.StringComparison]::OrdinalIgnoreCase)))"
                     f"{pid_cond}"
                     ") } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
                 )
@@ -239,6 +253,8 @@ class DatabaseManager:
                     check=False,
                 )
                 for pf in pid_files.values():
+                    if pf.name == "postmaster.pid":
+                        continue
                     try:
                         pf.unlink(missing_ok=True)
                     except OSError:
@@ -263,7 +279,7 @@ class DatabaseManager:
                         continue
                     args_lower = args.lower()
                     is_db_bin = any(
-                        b in args_lower for b in ("mariadbd", "mysqld", "redis-server", "valkey-server")
+                        b in args_lower for b in ("mariadbd", "mysqld", "redis-server", "valkey-server", "postgres")
                     )
                     if not is_db_bin:
                         continue
@@ -296,17 +312,39 @@ class DatabaseManager:
                         cleaned_pids.add(pid)
                         try:
                             os.kill(pid, signal.SIGTERM)
-                            for _ in range(6):
-                                time.sleep(0.5)
+                        except ProcessLookupError:
+                            pass
+                        except Exception:
+                            pass
+
+                if cleaned_pids:
+                    remaining = set(cleaned_pids)
+                    for _ in range(6):
+                        alive: set[int] = set()
+                        for pid in remaining:
+                            try:
                                 os.kill(pid, 0)
-                                if self._is_zombie_proc(pid):
-                                    raise ProcessLookupError()
+                                if not self._is_zombie_proc(pid):
+                                    alive.add(pid)
+                            except ProcessLookupError:
+                                pass
+                            except Exception:
+                                pass
+                        remaining = alive
+                        if not remaining:
+                            break
+                        time.sleep(0.5)
+                    for pid in remaining:
+                        try:
                             os.kill(pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
                         except Exception:
                             subprocess.run(["kill", "-9", str(pid)], check=False)
+
                 for pid, pf in pid_files.items():
+                    if pf.name == "postmaster.pid":
+                        continue
                     if pid in cleaned_pids or pid not in live_pids:
                         try:
                             pf.unlink(missing_ok=True)
@@ -338,6 +376,10 @@ class DatabaseManager:
             bundle = override_tls_bundle if override_tls_bundle is not None else self.get_active_tls_bundle(name)
             ca_path = override_ca_path if override_ca_path is not None else self.get_active_ca_path(name)
             return RedisEngine.ping(name, config, tls_bundle=bundle, override_ca_path=ca_path)
+        if config.is_postgres():
+            bundle = override_tls_bundle if override_tls_bundle is not None else self.get_active_tls_bundle(name)
+            ca_path = override_ca_path if override_ca_path is not None else self.get_active_ca_path(name)
+            return PostgresEngine.ping(name, config, tls_bundle=bundle, override_ca_path=ca_path)
         host = self.resolve_connect_host(config.ip)
         ext = ".exe" if BinaryManager.is_windows() else ""
         mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
@@ -387,13 +429,12 @@ class DatabaseManager:
             return False
 
     def _is_database_alive(self, name: str, config: DatabaseConfig) -> bool:
-        proc = self.active_processes.get(name)
-        if proc is not None and proc.poll() is not None:
+        if not self.is_running(name):
             return False
         if self._check_database_responsive_once(name, config):
             return True
         time.sleep(1.5)
-        if proc is not None and proc.poll() is not None:
+        if not self.is_running(name):
             return False
         return self._check_database_responsive_once(name, config)
 
@@ -401,13 +442,13 @@ class DatabaseManager:
         while not self._stop_event.wait(30.0):
             with self._map_lock:
                 items = [
-                    (n, cfg, self.active_processes.get(n))
+                    (n, cfg, self.active_processes.get(n), self.active_pg_pids.get(n))
                     for n, cfg in self.active_configs.items()
                 ]
-            for name, config, proc in items:
+            for name, config, proc, pg_pid in items:
                 if self._stop_event.is_set():
                     return
-                if proc is None:
+                if proc is None and pg_pid is None:
                     continue
                 LogManager.debug(f"Watchdog checking database '{name}' on port {config.port}...")
                 if not self._is_database_alive(name, config):
@@ -416,6 +457,7 @@ class DatabaseManager:
                             name not in self.active_configs
                             or self._stop_event.is_set()
                             or self.active_processes.get(name) is not proc
+                            or self.active_pg_pids.get(name) != pg_pid
                         ):
                             continue
                         print(
@@ -434,12 +476,15 @@ class DatabaseManager:
 
     def get_running_names(self) -> list[str]:
         with self._map_lock:
-            names = list(self.active_processes.keys())
+            names = list(dict.fromkeys([*self.active_processes.keys(), *self.active_pg_pids.keys()]))
         return [n for n in names if self.is_running(n)]
 
     def is_running(self, name: str) -> bool:
         proc = self.active_processes.get(name)
-        return proc is not None and proc.poll() is None
+        if proc is not None:
+            return proc.poll() is None
+        pg_pid = self.active_pg_pids.get(name)
+        return PostgresEngine.is_pid_alive(pg_pid)
 
     def get_binaries_dir(self) -> Path:
         return self.binaries_dir.resolve()
@@ -900,6 +945,7 @@ class DatabaseManager:
                 return True
             with self._map_lock:
                 self.active_processes.pop(name, None)
+                self.active_pg_pids.pop(name, None)
                 self.active_configs.pop(name, None)
 
             if not name or len(name) > 64 or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
@@ -914,16 +960,28 @@ class DatabaseManager:
                 return False
 
             is_redis = config.is_redis_family()
-            safe_user = config.username or ("default" if is_redis else "root")
+            is_pg = config.is_postgres()
+            safe_user = config.username or ("default" if is_redis else ("postgres" if is_pg else "root"))
             user_re = r"[a-zA-Z0-9_.-]+" if is_redis else r"[a-zA-Z0-9_]+"
-            if len(safe_user) > 80 or not re.fullmatch(user_re, safe_user):
+            max_user_len = 63 if is_pg else 80
+            if len(safe_user) > max_user_len or not re.fullmatch(user_re, safe_user):
                 print(
                     f"Invalid username for database '{name}': "
                     + (
                         "must be 1-80 alphanumeric characters, '_', '.', or '-'."
                         if is_redis
-                        else "must be 1-80 alphanumeric characters and underscores."
+                        else (
+                            "must be 1-63 alphanumeric characters and underscores."
+                            if is_pg
+                            else "must be 1-80 alphanumeric characters and underscores."
+                        )
                     ),
+                    file=sys.stderr,
+                )
+                return False
+            if is_pg and safe_user.lower().startswith("pg_"):
+                print(
+                    f"Invalid username for PostgreSQL database '{name}': role names starting with 'pg_' are reserved.",
                     file=sys.stderr,
                 )
                 return False
@@ -954,13 +1012,6 @@ class DatabaseManager:
                     raise ValueError("Invalid IP address or hostname in config.")
                 connect_host = self.resolve_connect_host(clean_bind_ip)
 
-                if self._is_port_open(connect_host, config.port, timeout=0.5):
-                    print(
-                        f"Failed to start database {name}: Port {config.port} is already in use on {connect_host}.",
-                        file=sys.stderr,
-                    )
-                    return False
-
                 data_dir = self.databases_dir / name
                 if is_redis:
                     if (data_dir / "mysql").is_dir():
@@ -970,19 +1021,59 @@ class DatabaseManager:
                             file=sys.stderr,
                         )
                         return False
-                    return self._start_redis_database(name, config, data_dir)
+                    if (data_dir / "PG_VERSION").is_file():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains PostgreSQL data "
+                            "('PG_VERSION'). Refusing to start as Redis/Valkey.",
+                            file=sys.stderr,
+                        )
+                        return False
+                elif is_pg:
+                    if (data_dir / "mysql").is_dir():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains MariaDB data "
+                            "('mysql/'). Refusing to start as PostgreSQL.",
+                            file=sys.stderr,
+                        )
+                        return False
+                    if (data_dir / "redis.conf").exists() or (data_dir / "dump.rdb").exists():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains Redis/Valkey data "
+                            "('redis.conf'/'dump.rdb'). Refusing to start as PostgreSQL.",
+                            file=sys.stderr,
+                        )
+                        return False
+                else:
+                    if (data_dir / "redis.conf").exists() or (data_dir / "dump.rdb").exists():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains Redis/Valkey data "
+                            "('redis.conf'/'dump.rdb'). Refusing to start as MariaDB.",
+                            file=sys.stderr,
+                        )
+                        return False
+                    if (data_dir / "PG_VERSION").is_file():
+                        print(
+                            f"Failed to start database {name}: directory '{data_dir}' contains PostgreSQL data "
+                            "('PG_VERSION'). Refusing to start as MariaDB.",
+                            file=sys.stderr,
+                        )
+                        return False
 
-                if (data_dir / "redis.conf").exists() or (data_dir / "dump.rdb").exists():
+                if self._is_port_open(connect_host, config.port, timeout=0.5):
                     print(
-                        f"Failed to start database {name}: directory '{data_dir}' contains Redis/Valkey data "
-                        "('redis.conf'/'dump.rdb'). Refusing to start as MariaDB.",
+                        f"Failed to start database {name}: Port {config.port} is already in use on {connect_host}.",
                         file=sys.stderr,
                     )
                     return False
 
+                if is_redis:
+                    return self._start_redis_database(name, config, data_dir)
+                if is_pg:
+                    return self._start_postgres_database(name, config, data_dir, safe_user)
+
                 with self._map_lock:
                     has_active_mariadb = any(
-                        not cfg.is_redis_family()
+                        cfg.is_mariadb()
                         for n, cfg in self.active_configs.items()
                         if (p := self.active_processes.get(n)) is not None and p.poll() is None
                     )
@@ -1083,40 +1174,45 @@ class DatabaseManager:
 
                 started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
                 started = False
+                aborted_for_shutdown = False
                 for _ in range(60):
+                    if self._stop_event.is_set():
+                        aborted_for_shutdown = True
+                        break
                     if proc.poll() is not None:
                         break
                     if self._check_database_responsive_once(name, config, started_ca_path) and proc.poll() is None:
                         started = True
                         break
-                    time.sleep(0.5)
+                    if self._stop_event.wait(0.5):
+                        aborted_for_shutdown = True
+                        break
 
-                if not started:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-                    if socket_file is not None:
-                        try:
-                            socket_file.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                if not started or aborted_for_shutdown:
+                    self._terminate_unregistered_process(name, config, proc, socket_file, started_ca_path, None)
+                    if aborted_for_shutdown:
+                        return False
                     details = self._read_tail_from_offset(err_log_path, log_offset)
                     raise RuntimeError(f"Database process for {name} failed to start on port {config.port}{details}")
 
                 with self._map_lock:
-                    self.active_processes[name] = proc
-                    self.active_configs[name] = config.copy()
-                    if started_ca_path is not None:
-                        self.active_ca_paths[name] = started_ca_path
+                    if self._stop_event.is_set():
+                        aborted_for_shutdown = True
                     else:
-                        self.active_ca_paths.pop(name, None)
-                    self.active_tls_bundles.pop(name, None)
-                    if tls_fingerprints is not None:
-                        self.active_tls_fingerprints[name] = tls_fingerprints
-                    else:
-                        self.active_tls_fingerprints.pop(name, None)
+                        self.active_processes[name] = proc
+                        self.active_configs[name] = config.copy()
+                        if started_ca_path is not None:
+                            self.active_ca_paths[name] = started_ca_path
+                        else:
+                            self.active_ca_paths.pop(name, None)
+                        self.active_tls_bundles.pop(name, None)
+                        if tls_fingerprints is not None:
+                            self.active_tls_fingerprints[name] = tls_fingerprints
+                        else:
+                            self.active_tls_fingerprints.pop(name, None)
+                if aborted_for_shutdown:
+                    self._terminate_unregistered_process(name, config, proc, socket_file, started_ca_path, None)
+                    return False
                 print(f"Database {name} successfully started!")
                 return True
             except Exception as e:
@@ -1171,13 +1267,6 @@ class DatabaseManager:
         log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
 
         conf_path = data_dir / "redis.conf"
-        runtime_conf = RedisEngine.build_runtime_conf_bytes(
-            data_dir=data_dir,
-            config=config,
-            socket_path=socket_file,
-            tls_bundle=tls_bundle,
-            major_version=caps.major_version,
-        )
         RedisEngine.write_redis_conf(
             conf_path=conf_path,
             data_dir=data_dir,
@@ -1190,37 +1279,264 @@ class DatabaseManager:
         LogManager.debug(f"Launching {config.display_engine()} daemon for '{name}' at {data_dir.resolve()}")
         env = os.environ.copy()
         RedisEngine.configure_library_environment(env, redis_bin_dir)
-        r_fd, w_fd = os.pipe()
+        is_win = BinaryManager.is_windows()
+        if is_win:
+            # Windows Redis 5.0 (Win32_service.cpp) crashes when argv[1] is "-" and requires a .conf file path.
+            # On-disk redis.conf contains zero credentials; auth is applied in memory over local RESP below.
+            err_log_file = open(err_log_path, "a", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    [str(server_exe.resolve()), str(conf_path.resolve())],
+                    cwd=str(data_dir.resolve()),
+                    env=env,
+                    stdout=err_log_file,
+                    stderr=subprocess.STDOUT,
+                )
+            finally:
+                err_log_file.close()
+        else:
+            runtime_conf = RedisEngine.build_runtime_conf_bytes(
+                data_dir=data_dir,
+                config=config,
+                socket_path=socket_file,
+                tls_bundle=tls_bundle,
+                major_version=caps.major_version,
+            )
+            r_fd, w_fd = os.pipe()
+            err_log_file = open(err_log_path, "a", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    [str(server_exe.resolve()), "-"],
+                    cwd=str(data_dir.resolve()),
+                    env=env,
+                    stdin=r_fd,
+                    stdout=err_log_file,
+                    stderr=subprocess.STDOUT,
+                )
+            except Exception:
+                os.close(w_fd)
+                raise
+            finally:
+                os.close(r_fd)
+                err_log_file.close()
+
+            try:
+                view = memoryview(runtime_conf)
+                written = 0
+                while written < len(runtime_conf):
+                    written += os.write(w_fd, view[written:])
+            except OSError:
+                pass
+            finally:
+                os.close(w_fd)
+
+        started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
+        win_auth_applied = not is_win
+        started = False
+        aborted_for_shutdown = False
+        for _ in range(60):
+            if self._stop_event.is_set():
+                aborted_for_shutdown = True
+                break
+            if proc.poll() is not None:
+                break
+            if not win_auth_applied:
+                try:
+                    RedisEngine.apply_runtime_auth(
+                        name,
+                        config,
+                        caps.major_version,
+                        tls_bundle=tls_bundle,
+                        override_ca_path=started_ca_path,
+                    )
+                    win_auth_applied = True
+                except (OSError, EOFError):
+                    if self._stop_event.wait(0.5):
+                        aborted_for_shutdown = True
+                        break
+                    continue
+            if (
+                self._check_database_responsive_once(
+                    name, config, override_ca_path=started_ca_path, override_tls_bundle=tls_bundle
+                )
+                and proc.poll() is None
+            ):
+                started = True
+                break
+            if self._stop_event.wait(0.5):
+                aborted_for_shutdown = True
+                break
+
+        if not started or aborted_for_shutdown:
+            self._terminate_unregistered_process(name, config, proc, socket_file, started_ca_path, tls_bundle)
+            if aborted_for_shutdown:
+                return False
+            details = self._read_tail_from_offset(err_log_path, log_offset)
+            raise RuntimeError(
+                f"{config.display_engine()} process for {name} failed to start on port {config.port}{details}"
+            )
+
+        with self._map_lock:
+            if self._stop_event.is_set():
+                aborted_for_shutdown = True
+            else:
+                self.active_processes[name] = proc
+                self.active_configs[name] = config.copy()
+                if started_ca_path is not None:
+                    self.active_ca_paths[name] = started_ca_path
+                else:
+                    self.active_ca_paths.pop(name, None)
+                if tls_bundle is not None:
+                    self.active_tls_bundles[name] = tls_bundle
+                else:
+                    self.active_tls_bundles.pop(name, None)
+                if tls_fingerprints is not None:
+                    self.active_tls_fingerprints[name] = tls_fingerprints
+                else:
+                    self.active_tls_fingerprints.pop(name, None)
+        if aborted_for_shutdown:
+            self._terminate_unregistered_process(name, config, proc, socket_file, started_ca_path, tls_bundle)
+            return False
+        print(f"Database {name} ({config.display_engine()}) successfully started!")
+        return True
+
+    def _start_postgres_database(
+        self,
+        name: str,
+        config: DatabaseConfig,
+        data_dir: Path,
+        safe_user: str,
+    ) -> bool:
+        pg_bin_dir = self.get_postgres_binaries_dir()
+        if not PostgresEngine.ensure_binaries(pg_bin_dir):
+            return False
+        pg_exe = PostgresEngine.find_postgres_exe(pg_bin_dir)
+        if pg_exe is None:
+            raise FileNotFoundError(f"Could not find postgres in {pg_bin_dir / 'bin'}")
+
+        PostgresEngine.initialize_datadir_if_needed(pg_bin_dir, data_dir)
+
+        tls_bundle: TlsBundle | None = None
+        tls_fingerprints: tuple[str, str, str] | None = None
+        if config.ssl:
+            tls_bundle = self.tls_manager.ensure_database_tls(name, config)
+            tls_fingerprints = self._read_tls_fingerprints(
+                (tls_bundle.ca_path, tls_bundle.server_cert_path, tls_bundle.server_key_path)
+            )
+
+        started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
+
+        if BinaryManager.is_windows():
+            # On Windows, postgres.exe rejects Administrator accounts directly, while pg_ctl.exe
+            # uses Win32 CreateRestrictedToken to drop admin privileges safely.
+            PostgresEngine.write_postgresql_conf(data_dir / "postgresql.conf", config, None, tls_bundle)
+            PostgresEngine.write_windows_bootstrap_pg_hba_conf(data_dir / "pg_hba.conf", config)
+
+            err_log_path = self._prepare_error_log(data_dir, filename="postgres_error.log")
+            log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
+
+            LogManager.debug(f"Launching PostgreSQL via pg_ctl for '{name}' at {data_dir.resolve()}")
+            pg_pid = PostgresEngine.start_via_pg_ctl(pg_bin_dir, data_dir, err_log_path)
+            try:
+                if self._stop_event.is_set():
+                    PostgresEngine.shutdown(pg_bin_dir, data_dir)
+                    PostgresEngine.kill_pid(pg_pid)
+                    return False
+                PostgresEngine.apply_online_bootstrap_sql(
+                    data_dir=data_dir,
+                    db_name=name,
+                    safe_user=safe_user,
+                    password=config.password,
+                    config=config,
+                    tls_bundle=tls_bundle,
+                    override_ca_path=started_ca_path,
+                )
+                ready = False
+                aborted_for_shutdown = False
+                for _ in range(20):
+                    if self._stop_event.is_set():
+                        aborted_for_shutdown = True
+                        break
+                    if not PostgresEngine.is_pid_alive(pg_pid):
+                        break
+                    if self._check_database_responsive_once(
+                        name, config, override_ca_path=started_ca_path, override_tls_bundle=tls_bundle
+                    ):
+                        ready = True
+                        break
+                    if self._stop_event.wait(0.25):
+                        aborted_for_shutdown = True
+                        break
+                if aborted_for_shutdown or not ready:
+                    PostgresEngine.shutdown(pg_bin_dir, data_dir)
+                    PostgresEngine.kill_pid(pg_pid)
+                    if aborted_for_shutdown:
+                        return False
+                    details = self._read_tail_from_offset(err_log_path, log_offset)
+                    raise RuntimeError(
+                        f"PostgreSQL process for {name} failed healthcheck on port {config.port}{details}"
+                    )
+            except Exception:
+                PostgresEngine.shutdown(pg_bin_dir, data_dir)
+                PostgresEngine.kill_pid(pg_pid)
+                raise
+
+            aborted_for_shutdown = False
+            with self._map_lock:
+                if self._stop_event.is_set():
+                    aborted_for_shutdown = True
+                else:
+                    self.active_processes.pop(name, None)
+                    self.active_pg_pids[name] = pg_pid
+                    self.active_configs[name] = config.copy()
+                    if started_ca_path is not None:
+                        self.active_ca_paths[name] = started_ca_path
+                    else:
+                        self.active_ca_paths.pop(name, None)
+                    if tls_bundle is not None:
+                        self.active_tls_bundles[name] = tls_bundle
+                    else:
+                        self.active_tls_bundles.pop(name, None)
+                    if tls_fingerprints is not None:
+                        self.active_tls_fingerprints[name] = tls_fingerprints
+                    else:
+                        self.active_tls_fingerprints.pop(name, None)
+            if aborted_for_shutdown:
+                PostgresEngine.shutdown(pg_bin_dir, data_dir)
+                PostgresEngine.kill_pid(pg_pid)
+                return False
+            print(f"Database {name} (PostgreSQL) successfully started!")
+            return True
+
+        PostgresEngine.apply_bootstrap_sql(pg_bin_dir, data_dir, name, safe_user, config.password)
+
+        socket_dir = PostgresEngine.resolve_socket_dir()
+        PostgresEngine.write_postgresql_conf(data_dir / "postgresql.conf", config, socket_dir, tls_bundle)
+        PostgresEngine.write_pg_hba_conf(data_dir / "pg_hba.conf", config, has_password=bool(config.password))
+
+        err_log_path = self._prepare_error_log(data_dir, filename="postgres_error.log")
+        log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
+
+        LogManager.debug(f"Launching PostgreSQL daemon for '{name}' at {data_dir.resolve()}")
+        env = os.environ.copy()
+        PostgresEngine.configure_library_environment(env, pg_bin_dir)
         err_log_file = open(err_log_path, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
-                [str(server_exe.resolve()), "-"],
+                [str(pg_exe.resolve()), "-D", str(data_dir.resolve())],
                 cwd=str(data_dir.resolve()),
                 env=env,
-                stdin=r_fd,
                 stdout=err_log_file,
                 stderr=subprocess.STDOUT,
             )
-        except Exception:
-            os.close(w_fd)
-            raise
         finally:
-            os.close(r_fd)
             err_log_file.close()
-
-        try:
-            view = memoryview(runtime_conf)
-            written = 0
-            while written < len(runtime_conf):
-                written += os.write(w_fd, view[written:])
-        except OSError:
-            pass
-        finally:
-            os.close(w_fd)
-
-        started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
         started = False
+        aborted_for_shutdown = False
         for _ in range(60):
+            if self._stop_event.is_set():
+                aborted_for_shutdown = True
+                break
             if proc.poll() is not None:
                 break
             if (
@@ -1231,53 +1547,155 @@ class DatabaseManager:
             ):
                 started = True
                 break
-            time.sleep(0.5)
+            if self._stop_event.wait(0.5):
+                aborted_for_shutdown = True
+                break
 
-        if not started:
+        if not started or aborted_for_shutdown:
+            self._terminate_unregistered_process(name, config, proc, None, started_ca_path, tls_bundle)
+            if aborted_for_shutdown:
+                return False
+            details = self._read_tail_from_offset(err_log_path, log_offset)
+            raise RuntimeError(
+                f"PostgreSQL process for {name} failed to start on port {config.port}{details}"
+            )
+
+        with self._map_lock:
+            if self._stop_event.is_set():
+                aborted_for_shutdown = True
+            else:
+                self.active_processes[name] = proc
+                self.active_configs[name] = config.copy()
+                if started_ca_path is not None:
+                    self.active_ca_paths[name] = started_ca_path
+                else:
+                    self.active_ca_paths.pop(name, None)
+                if tls_bundle is not None:
+                    self.active_tls_bundles[name] = tls_bundle
+                else:
+                    self.active_tls_bundles.pop(name, None)
+                if tls_fingerprints is not None:
+                    self.active_tls_fingerprints[name] = tls_fingerprints
+                else:
+                    self.active_tls_fingerprints.pop(name, None)
+        if aborted_for_shutdown:
+            self._terminate_unregistered_process(name, config, proc, None, started_ca_path, tls_bundle)
+            return False
+        print(f"Database {name} (PostgreSQL) successfully started!")
+        return True
+
+    @staticmethod
+    def _terminate_process_tree(proc: subprocess.Popen) -> None:
+        if BinaryManager.is_windows():
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
             proc.kill()
             try:
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            if socket_file is not None:
+
+    def _wait_windows_redis_exe_unlocked(self) -> None:
+        if not BinaryManager.is_windows() or self.redis_binaries_dir is None:
+            return
+        server_exe = RedisEngine.find_server_exe(self.redis_binaries_dir)
+        if server_exe is None:
+            return
+        for _ in range(20):
+            try:
+                with open(server_exe, "r+b"):
+                    return
+            except OSError:
+                time.sleep(0.15)
+
+    def _terminate_unregistered_process(
+        self,
+        name: str,
+        config: DatabaseConfig,
+        proc: subprocess.Popen,
+        socket_file: Path | None,
+        ca_path: Path | None,
+        tls_bundle: TlsBundle | None,
+    ) -> None:
+        try:
+            if proc.poll() is None:
+                if config.is_postgres():
+                    PostgresEngine.shutdown(self.get_postgres_binaries_dir(), self.databases_dir / name)
+                elif config.is_redis_family():
+                    RedisEngine.shutdown(name, config, tls_bundle=tls_bundle, override_ca_path=ca_path)
                 try:
-                    socket_file.unlink(missing_ok=True)
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                self._terminate_process_tree(proc)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        finally:
+            if not BinaryManager.is_windows():
+                try:
+                    if config.is_postgres():
+                        PostgresEngine.resolve_socket_file(config.port).unlink(missing_ok=True)
+                    elif socket_file is not None:
+                        socket_file.unlink(missing_ok=True)
                 except OSError:
                     pass
-            details = self._read_tail_from_offset(err_log_path, log_offset)
-            raise RuntimeError(
-                f"{config.display_engine()} process for {name} failed to start on port {config.port}{details}"
-            )
-
-        with self._map_lock:
-            self.active_processes[name] = proc
-            self.active_configs[name] = config.copy()
-            if started_ca_path is not None:
-                self.active_ca_paths[name] = started_ca_path
-            else:
-                self.active_ca_paths.pop(name, None)
-            if tls_bundle is not None:
-                self.active_tls_bundles[name] = tls_bundle
-            else:
-                self.active_tls_bundles.pop(name, None)
-            if tls_fingerprints is not None:
-                self.active_tls_fingerprints[name] = tls_fingerprints
-            else:
-                self.active_tls_fingerprints.pop(name, None)
-        print(f"Database {name} ({config.display_engine()}) successfully started!")
-        return True
+            if config.is_redis_family():
+                try:
+                    (self.databases_dir / name / "redis.pid").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if BinaryManager.is_windows():
+                    self._wait_windows_redis_exe_unlocked()
 
     def stop_database(self, name: str) -> None:
         with self._get_db_lock(name):
             with self._map_lock:
-                if name not in self.active_processes:
+                if name not in self.active_processes and name not in self.active_pg_pids:
                     print(f"Database {name} is not running (already stopped).")
                     return
                 proc = self.active_processes.pop(name, None)
+                pg_pid = self.active_pg_pids.pop(name, None)
                 config = self.active_configs.pop(name, None)
                 ca_path = self.active_ca_paths.pop(name, None)
                 tls_bundle = self.active_tls_bundles.pop(name, None)
                 self.active_tls_fingerprints.pop(name, None)
+            if proc is None and pg_pid is not None:
+                print(f"Stopping database: {name}...")
+                try:
+                    PostgresEngine.shutdown(self.get_postgres_binaries_dir(), self.databases_dir / name)
+                    for _ in range(10):
+                        if not PostgresEngine.is_pid_alive(pg_pid):
+                            break
+                        time.sleep(0.5)
+                    if PostgresEngine.is_pid_alive(pg_pid):
+                        PostgresEngine.kill_pid(pg_pid)
+                except Exception:
+                    PostgresEngine.kill_pid(pg_pid)
+                print(f"Database {name} stopped.")
+                return
             if proc is not None:
                 print(f"Stopping database: {name}...")
                 try:
@@ -1288,6 +1706,11 @@ class DatabaseManager:
                                 f"on port {config.port}"
                             )
                             RedisEngine.shutdown(name, config, tls_bundle=tls_bundle, override_ca_path=ca_path)
+                        elif config.is_postgres():
+                            LogManager.debug(
+                                f"Sending graceful pg_ctl fast stop to PostgreSQL '{name}' on port {config.port}"
+                            )
+                            PostgresEngine.shutdown(self.get_postgres_binaries_dir(), self.databases_dir / name)
                         else:
                             ext = ".exe" if BinaryManager.is_windows() else ""
                             mysqladmin = self.binaries_dir / "bin" / f"mysqladmin{ext}"
@@ -1340,15 +1763,7 @@ class DatabaseManager:
                             pass
 
                     if proc.poll() is None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            try:
-                                proc.wait(timeout=5)
-                            except Exception:
-                                pass
+                        self._terminate_process_tree(proc)
                 except Exception:
                     try:
                         proc.kill()
@@ -1357,8 +1772,11 @@ class DatabaseManager:
                 finally:
                     if not BinaryManager.is_windows() and config is not None:
                         try:
-                            socket_file = resolve_unix_socket_path(config.port, name)
-                            socket_file.unlink(missing_ok=True)
+                            if config.is_postgres():
+                                PostgresEngine.resolve_socket_file(config.port).unlink(missing_ok=True)
+                            else:
+                                socket_file = resolve_unix_socket_path(config.port, name)
+                                socket_file.unlink(missing_ok=True)
                         except Exception:
                             pass
                     if config is not None and config.is_redis_family():
@@ -1366,11 +1784,18 @@ class DatabaseManager:
                             (self.databases_dir / name / "redis.pid").unlink(missing_ok=True)
                         except Exception:
                             pass
+                        if BinaryManager.is_windows():
+                            self._wait_windows_redis_exe_unlocked()
                 print(f"Database {name} stopped.")
 
     def stop_all(self) -> None:
         self._stop_event.set()
-        with self._map_lock:
-            names = list(self.active_processes.keys())
-        for name in names:
-            self.stop_database(name)
+        if self._watchdog_thread.is_alive() and threading.current_thread() is not self._watchdog_thread:
+            self._watchdog_thread.join(timeout=20.0)
+        while True:
+            with self._map_lock:
+                names = list(dict.fromkeys([*self.active_processes.keys(), *self.active_pg_pids.keys()]))
+            if not names:
+                break
+            for name in names:
+                self.stop_database(name)
