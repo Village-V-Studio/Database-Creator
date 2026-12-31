@@ -766,16 +766,49 @@ public class RedisEngine {
         }
     }
 
-    public static void writeRedisConf(
-            Path confPath,
+    private static void appendEscapedRedisConfChars(Appendable out, char[] chars) throws IOException {
+        if (chars == null) {
+            return;
+        }
+        for (char c : chars) {
+            switch (c) {
+                case '\\' -> out.append("\\\\");
+                case '"' -> out.append("\\\"");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                case '\b' -> out.append("\\b");
+                case 0x07 -> out.append("\\a");
+                default -> {
+                    if (c < 0x20 || c == 0x7F) {
+                        out.append(String.format("\\x%02x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+    }
+
+    public static void validateAclUsername(DatabaseConfig config, int majorVersion) {
+        String username = config.getUsername() != null ? config.getUsername().trim() : "default";
+        if (username.isEmpty()) {
+            username = "default";
+        }
+        boolean isDefaultUser = "default".equalsIgnoreCase(username);
+        if (majorVersion >= 6 && !isDefaultUser && !SAFE_ACL_USER_PATTERN.matcher(username).matches()) {
+            throw new IllegalArgumentException("Invalid Redis/Valkey ACL username: '" + username + "'");
+        }
+    }
+
+    private static List<String> buildBaseConfLines(
             Path dataDir,
             DatabaseConfig config,
             Path socketPath,
             TlsManager.TlsBundle tlsBundle,
-            int majorVersion) throws Exception {
+            boolean allowUnprotectedWildcard) {
         String bindIp = DatabaseManager.normalizeBindAddress(config.getIp());
-        char[] passwordChars = config.getPassword() != null ? config.getPassword() : new char[0];
-        String protectedMode = (passwordChars.length == 0 && "%".equals(bindIp)) ? "no" : "yes";
+        String protectedMode = (allowUnprotectedWildcard && "%".equals(bindIp)) ? "no" : "yes";
         List<String> lines = new ArrayList<>();
         lines.add("daemonize no");
         lines.add("protected-mode " + protectedMode);
@@ -826,41 +859,20 @@ public class RedisEngine {
         lines.add("save 60 10000");
         lines.add("rdbcompression yes");
         lines.add("rdbchecksum yes");
+        return lines;
+    }
 
-        String username = config.getUsername() != null ? config.getUsername().trim() : "default";
-        if (username.isEmpty()) {
-            username = "default";
-        }
-        boolean isDefaultUser = "default".equalsIgnoreCase(username);
-
+    public static void writeRedisConf(
+            Path confPath,
+            Path dataDir,
+            DatabaseConfig config,
+            Path socketPath,
+            TlsManager.TlsBundle tlsBundle,
+            int majorVersion) throws Exception {
+        List<String> lines = buildBaseConfLines(dataDir, config, socketPath, tlsBundle, false);
+        lines.add("# Authentication credentials are supplied in-memory via stdin by Database Creator");
         if (majorVersion >= 6) {
-            if (!isDefaultUser && !SAFE_ACL_USER_PATTERN.matcher(username).matches()) {
-                throw new IllegalArgumentException("Invalid Redis/Valkey ACL username: '" + username + "'");
-            }
-            String authClause;
-            if (passwordChars.length > 0) {
-                byte[] pwBytes = new String(passwordChars).getBytes(StandardCharsets.UTF_8);
-                MessageDigest md = MessageDigest.getInstance("SHA-256");
-                authClause = "#" + HexFormat.of().formatHex(md.digest(pwBytes));
-                java.util.Arrays.fill(pwBytes, (byte) 0);
-            } else {
-                authClause = "nopass";
-            }
-            if (isDefaultUser) {
-                lines.add("user default on " + authClause + " ~* +@all");
-            } else {
-                lines.add("user default off resetpass");
-                lines.add("user " + username + " on " + authClause + " ~* +@all");
-            }
-        } else {
-            if (!isDefaultUser) {
-                System.err.println("[RedisEngine] WARNING: Redis " + majorVersion
-                        + ".x does not support ACL users; falling back to single 'requirepass' password (username '"
-                        + username + "' ignored).");
-            }
-            if (passwordChars.length > 0) {
-                lines.add("requirepass \"" + escapeRedisConfString(new String(passwordChars)) + "\"");
-            }
+            lines.add("user default off resetpass");
         }
 
         if (confPath.getParent() != null) {
@@ -882,6 +894,55 @@ public class RedisEngine {
             Files.write(confPath, bytes,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
             SecurityUtils.secureFile(confPath);
+        }
+    }
+
+    public static void writeRuntimeRedisConf(
+            Appendable out,
+            Path dataDir,
+            DatabaseConfig config,
+            Path socketPath,
+            TlsManager.TlsBundle tlsBundle,
+            int majorVersion) throws IOException {
+        validateAclUsername(config, majorVersion);
+        char[] passwordChars = config.getPassword() != null ? config.getPassword() : new char[0];
+        List<String> baseLines = buildBaseConfLines(dataDir, config, socketPath, tlsBundle, passwordChars.length == 0);
+        for (String line : baseLines) {
+            out.append(line).append('\n');
+        }
+
+        String username = config.getUsername() != null ? config.getUsername().trim() : "default";
+        if (username.isEmpty()) {
+            username = "default";
+        }
+        boolean isDefaultUser = "default".equalsIgnoreCase(username);
+
+        if (majorVersion >= 6) {
+            if (isDefaultUser) {
+                out.append("user default on resetpass ");
+            } else {
+                out.append("user default off resetpass\n");
+                out.append("user ").append(username).append(" on resetpass ");
+            }
+            if (passwordChars.length > 0) {
+                out.append("\">");
+                appendEscapedRedisConfChars(out, passwordChars);
+                out.append("\"");
+            } else {
+                out.append("nopass");
+            }
+            out.append(" ~* +@all\n");
+        } else {
+            if (!isDefaultUser) {
+                System.err.println("[RedisEngine] WARNING: Redis " + majorVersion
+                        + ".x does not support ACL users; falling back to single 'requirepass' password (username '"
+                        + username + "' ignored).");
+            }
+            if (passwordChars.length > 0) {
+                out.append("requirepass \"");
+                appendEscapedRedisConfChars(out, passwordChars);
+                out.append("\"\n");
+            }
         }
     }
 
@@ -1209,7 +1270,7 @@ public class RedisEngine {
             }
         }
 
-        SSLContext ctx = SSLContext.getInstance("TLS");
+        SSLContext ctx = SSLContext.getInstance("TLSv1.3");
         ctx.init(keyManagers, tmf.getTrustManagers(), null);
         return ctx;
     }
@@ -1265,6 +1326,10 @@ public class RedisEngine {
             SSLContext ctx = buildClientSslContext(config, tlsBundle, overrideCaPath);
             SSLSocket sslSocket = (SSLSocket) ctx.getSocketFactory()
                     .createSocket(raw, host, config.getPort(), true);
+            boolean allowTls12 = config.getTlsVersion() != null
+                    && config.getTlsVersion().toLowerCase(Locale.ROOT).contains("tlsv1.2");
+            sslSocket.setEnabledProtocols(
+                    allowTls12 ? new String[] { "TLSv1.3", "TLSv1.2" } : new String[] { "TLSv1.3" });
             SSLParameters params = sslSocket.getSSLParameters();
             params.setEndpointIdentificationAlgorithm("");
             sslSocket.setSSLParameters(params);

@@ -1403,19 +1403,26 @@ public final class DatabaseManager {
         long logOffset = errLogFile.exists() ? errLogFile.length() : 0L;
 
         Path confPath = dataDir.toPath().resolve("redis.conf");
+        RedisEngine.validateAclUsername(config, caps.majorVersion());
         RedisEngine.writeRedisConf(confPath, dataDir.toPath(), config, socketPath, tlsBundle, caps.majorVersion());
 
         LogManager.debug("Launching " + config.displayEngine() + " daemon for '" + name + "' at "
                 + dataDir.getAbsolutePath());
         ProcessBuilder pb = new ProcessBuilder(
                 serverExe.getAbsolutePath(),
-                confPath.toAbsolutePath().normalize().toString());
+                "-");
         pb.directory(dataDir.getAbsoluteFile());
         LogManager.configureProcessTimezone(pb.environment());
         RedisEngine.configureLibraryEnvironment(pb.environment(), redisBinDir);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(errLogFile));
         pb.redirectErrorStream(true);
         Process proc = pb.start();
+
+        try (BufferedWriter w = new BufferedWriter(
+                new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8))) {
+            RedisEngine.writeRuntimeRedisConf(w, dataDir.toPath(), config, socketPath, tlsBundle, caps.majorVersion());
+        } catch (IOException ignored) {
+        }
 
         Path startedCaPath = tlsBundle != null ? tlsBundle.caPath() : null;
         boolean started = false;

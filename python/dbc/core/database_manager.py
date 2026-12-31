@@ -1171,6 +1171,13 @@ class DatabaseManager:
         log_offset = err_log_path.stat().st_size if err_log_path.exists() else 0
 
         conf_path = data_dir / "redis.conf"
+        runtime_conf = RedisEngine.build_runtime_conf_bytes(
+            data_dir=data_dir,
+            config=config,
+            socket_path=socket_file,
+            tls_bundle=tls_bundle,
+            major_version=caps.major_version,
+        )
         RedisEngine.write_redis_conf(
             conf_path=conf_path,
             data_dir=data_dir,
@@ -1183,17 +1190,33 @@ class DatabaseManager:
         LogManager.debug(f"Launching {config.display_engine()} daemon for '{name}' at {data_dir.resolve()}")
         env = os.environ.copy()
         RedisEngine.configure_library_environment(env, redis_bin_dir)
+        r_fd, w_fd = os.pipe()
         err_log_file = open(err_log_path, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
-                [str(server_exe.resolve()), str(conf_path.resolve())],
+                [str(server_exe.resolve()), "-"],
                 cwd=str(data_dir.resolve()),
                 env=env,
+                stdin=r_fd,
                 stdout=err_log_file,
                 stderr=subprocess.STDOUT,
             )
+        except Exception:
+            os.close(w_fd)
+            raise
         finally:
+            os.close(r_fd)
             err_log_file.close()
+
+        try:
+            view = memoryview(runtime_conf)
+            written = 0
+            while written < len(runtime_conf):
+                written += os.write(w_fd, view[written:])
+        except OSError:
+            pass
+        finally:
+            os.close(w_fd)
 
         started_ca_path = tls_bundle.ca_path if tls_bundle is not None else None
         started = False

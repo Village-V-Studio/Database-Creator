@@ -1,4 +1,3 @@
-import hashlib
 import os
 import platform
 import re
@@ -650,18 +649,17 @@ class RedisEngine:
                 os.chmod(dst, 0o700)
 
     @staticmethod
-    def write_redis_conf(
-        conf_path: Path,
+    def _build_base_conf_lines(
         data_dir: Path,
         config: DatabaseConfig,
         socket_path: Path | None,
         tls_bundle: TlsBundle | None,
-        major_version: int = 6,
-    ) -> None:
+        allow_unprotected_wildcard: bool = False,
+    ) -> list[str]:
         bind_ip = (config.ip or "127.0.0.1").strip()
         if bind_ip.startswith("[") and bind_ip.endswith("]") and len(bind_ip) > 2:
             bind_ip = bind_ip[1:-1].strip()
-        protected_mode = "no" if (bind_ip == "%" and not (config.password or "")) else "yes"
+        protected_mode = "no" if (bind_ip == "%" and allow_unprotected_wildcard) else "yes"
         lines: list[str] = [
             "daemonize no",
             f"protected-mode {protected_mode}",
@@ -699,33 +697,28 @@ class RedisEngine:
                 "rdbchecksum yes",
             ]
         )
+        return lines
 
-        username = (config.username or "default").strip() or "default"
-        password = config.password or ""
-        is_default_user = username.lower() == "default"
-
+    @classmethod
+    def write_redis_conf(
+        cls,
+        conf_path: Path,
+        data_dir: Path,
+        config: DatabaseConfig,
+        socket_path: Path | None,
+        tls_bundle: TlsBundle | None,
+        major_version: int = 6,
+    ) -> None:
+        lines = cls._build_base_conf_lines(
+            data_dir=data_dir,
+            config=config,
+            socket_path=socket_path,
+            tls_bundle=tls_bundle,
+            allow_unprotected_wildcard=False,
+        )
+        lines.append("# Authentication credentials are supplied in-memory via stdin by Database Creator")
         if major_version >= 6:
-            if not is_default_user and not _SAFE_ACL_USER_RE.fullmatch(username):
-                raise ValueError(f"Invalid Redis/Valkey ACL username: '{username}'")
-            auth_clause = (
-                f"#{hashlib.sha256(password.encode('utf-8')).hexdigest()}"
-                if password
-                else "nopass"
-            )
-            if is_default_user:
-                lines.append(f"user default on {auth_clause} ~* +@all")
-            else:
-                lines.append("user default off resetpass")
-                lines.append(f"user {username} on {auth_clause} ~* +@all")
-        else:
-            if not is_default_user:
-                print(
-                    f"[RedisEngine] WARNING: Redis {major_version}.x does not support ACL users; "
-                    f"falling back to single 'requirepass' password (username '{username}' ignored).",
-                    file=sys.stderr,
-                )
-            if password:
-                lines.append(f'requirepass "{escape_redis_conf_string(password)}"')
+            lines.append("user default off resetpass")
 
         content = "\n".join(lines) + "\n"
         conf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -736,6 +729,47 @@ class RedisEngine:
         else:
             conf_path.write_text(content, encoding="utf-8")
         secure_path(conf_path, is_dir=False)
+
+    @classmethod
+    def build_runtime_conf_bytes(
+        cls,
+        data_dir: Path,
+        config: DatabaseConfig,
+        socket_path: Path | None,
+        tls_bundle: TlsBundle | None,
+        major_version: int = 6,
+    ) -> bytes:
+        username = (config.username or "default").strip() or "default"
+        password = config.password or ""
+        is_default_user = username.lower() == "default"
+        lines = cls._build_base_conf_lines(
+            data_dir=data_dir,
+            config=config,
+            socket_path=socket_path,
+            tls_bundle=tls_bundle,
+            allow_unprotected_wildcard=not bool(password),
+        )
+
+        if major_version >= 6:
+            if not is_default_user and not _SAFE_ACL_USER_RE.fullmatch(username):
+                raise ValueError(f"Invalid Redis/Valkey ACL username: '{username}'")
+            auth_clause = f'">{escape_redis_conf_string(password)}"' if password else "nopass"
+            if is_default_user:
+                lines.append(f"user default on resetpass {auth_clause} ~* +@all")
+            else:
+                lines.append("user default off resetpass")
+                lines.append(f"user {username} on resetpass {auth_clause} ~* +@all")
+        else:
+            if not is_default_user:
+                print(
+                    f"[RedisEngine] WARNING: Redis {major_version}.x does not support ACL users; "
+                    f"falling back to single 'requirepass' password (username '{username}' ignored).",
+                    file=sys.stderr,
+                )
+            if password:
+                lines.append(f'requirepass "{escape_redis_conf_string(password)}"')
+
+        return ("\n".join(lines) + "\n").encode("utf-8")
 
     @staticmethod
     def _resolve_connect_host(configured_ip: str | None) -> str:
@@ -776,16 +810,18 @@ class RedisEngine:
             return raw_sock
 
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_REQUIRED
             ca_path: Path | None = override_ca_path
             if ca_path is None and tls_bundle is not None:
                 ca_path = tls_bundle.ca_path
             if ca_path is None and config.ssl_ca.strip():
                 ca_path = Path(config.ssl_ca).resolve()
-            if ca_path is not None:
-                ctx.load_verify_locations(cafile=str(ca_path))
+            ca_file = str(ca_path) if ca_path is not None else None
+            ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            if "tlsv1.2" not in (config.tls_version or "").lower():
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
             client_cert: Path | None = None
             client_key: Path | None = None
             if tls_bundle is not None and tls_bundle.client_cert_path and tls_bundle.client_key_path:

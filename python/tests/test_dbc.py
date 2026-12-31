@@ -1098,7 +1098,6 @@ class TestDBC(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp)
             secret_pw = 'My"Weird\\Pass!2026'
-            expected_hash = hashlib.sha256(secret_pw.encode("utf-8")).hexdigest()
             conf_path = tp / "redis.conf"
             cfg = DatabaseConfig(
                 engine="redis",
@@ -1122,7 +1121,8 @@ class TestDBC(unittest.TestCase):
             RedisEngine.write_redis_conf(conf_path, tp / "data", cfg, None, bundle, major_version=6)
             text = conf_path.read_text(encoding="utf-8")
             self.assertNotIn(secret_pw, text)
-            self.assertIn(f"user app_cache on #{expected_hash} ~* +@all", text)
+            self.assertNotIn("app_cache", text)
+            self.assertNotIn("requirepass", text)
             self.assertIn("user default off resetpass", text)
             self.assertIn("port 0", text)
             self.assertIn("tls-port 6399", text)
@@ -1131,12 +1131,33 @@ class TestDBC(unittest.TestCase):
             if os.name != "nt":
                 self.assertEqual(0o600, conf_path.stat().st_mode & 0o777)
 
+            runtime_text = RedisEngine.build_runtime_conf_bytes(
+                tp / "data", cfg, None, bundle, major_version=6
+            ).decode("utf-8")
+            self.assertIn('user default off resetpass', runtime_text)
+            self.assertIn('user app_cache on resetpass ">My\\"Weird\\\\Pass!2026" ~* +@all', runtime_text)
+
+            v5_conf = tp / "redis_v5.conf"
+            RedisEngine.write_redis_conf(v5_conf, tp / "data", cfg, None, None, major_version=5)
+            v5_disk = v5_conf.read_text(encoding="utf-8")
+            self.assertNotIn(secret_pw, v5_disk)
+            self.assertNotIn("requirepass", v5_disk)
+            v5_runtime = RedisEngine.build_runtime_conf_bytes(
+                tp / "data", cfg, None, None, major_version=5
+            ).decode("utf-8")
+            self.assertIn('requirepass "My\\"Weird\\\\Pass!2026"', v5_runtime)
+
             root_cfg = DatabaseConfig(engine="redis", port=6400, username="root", password=secret_pw)
             root_conf = tp / "redis_root.conf"
             RedisEngine.write_redis_conf(root_conf, tp / "data", root_cfg, None, None, major_version=6)
-            root_text = root_conf.read_text(encoding="utf-8")
-            self.assertIn("user default off resetpass", root_text)
-            self.assertIn(f"user root on #{expected_hash} ~* +@all", root_text)
+            root_disk = root_conf.read_text(encoding="utf-8")
+            self.assertNotIn(secret_pw, root_disk)
+            self.assertIn("user default off resetpass", root_disk)
+            root_runtime = RedisEngine.build_runtime_conf_bytes(
+                tp / "data", root_cfg, None, None, major_version=6
+            ).decode("utf-8")
+            self.assertIn("user default off resetpass", root_runtime)
+            self.assertIn('user root on resetpass ">My\\"Weird\\\\Pass!2026" ~* +@all', root_runtime)
 
     def test_engine_mix_directory_guard(self):
         orig_cwd = Path.cwd()

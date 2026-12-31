@@ -8,8 +8,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import net.lingala.zip4j.ZipFile;
@@ -86,8 +84,6 @@ public class RedisEngineTest {
     @Test
     void testWriteRedisConfHashesPasswordAndConfiguresTls(@TempDir Path tempDir) throws Exception {
         String secretPw = "My\"Weird\\Pass!2026";
-        String expectedHash = HexFormat.of().formatHex(
-                MessageDigest.getInstance("SHA-256").digest(secretPw.getBytes(StandardCharsets.UTF_8)));
 
         DatabaseConfig cfg = new DatabaseConfig();
         cfg.setEngine("redis");
@@ -112,8 +108,9 @@ public class RedisEngineTest {
         RedisEngine.writeRedisConf(confPath, tempDir.resolve("data"), cfg, null, bundle, 6);
 
         String text = Files.readString(confPath, StandardCharsets.UTF_8);
-        assertFalse(text.contains(secretPw), "Plaintext password must never appear in Redis 6+ config");
-        assertTrue(text.contains("user app_cache on #" + expectedHash + " ~* +@all"));
+        assertFalse(text.contains(secretPw), "Plaintext password must never appear in on-disk redis.conf");
+        assertFalse(text.contains("app_cache"), "ACL username must not appear in on-disk redis.conf");
+        assertFalse(text.contains("requirepass"), "requirepass must never appear in on-disk redis.conf");
         assertTrue(text.contains("user default off resetpass"));
         assertTrue(text.contains("port 0"));
         assertTrue(text.contains("tls-port 6399"));
@@ -123,6 +120,21 @@ public class RedisEngineTest {
             assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(confPath)));
         }
 
+        StringBuilder runtimeSb = new StringBuilder();
+        RedisEngine.writeRuntimeRedisConf(runtimeSb, tempDir.resolve("data"), cfg, null, bundle, 6);
+        String runtimeText = runtimeSb.toString();
+        assertTrue(runtimeText.contains("user default off resetpass"));
+        assertTrue(runtimeText.contains("user app_cache on resetpass \">My\\\"Weird\\\\Pass!2026\" ~* +@all"));
+
+        Path v5Conf = tempDir.resolve("redis_v5.conf");
+        RedisEngine.writeRedisConf(v5Conf, tempDir.resolve("data"), cfg, null, null, 5);
+        String v5Disk = Files.readString(v5Conf, StandardCharsets.UTF_8);
+        assertFalse(v5Disk.contains(secretPw));
+        assertFalse(v5Disk.contains("requirepass"));
+        StringBuilder v5Runtime = new StringBuilder();
+        RedisEngine.writeRuntimeRedisConf(v5Runtime, tempDir.resolve("data"), cfg, null, null, 5);
+        assertTrue(v5Runtime.toString().contains("requirepass \"My\\\"Weird\\\\Pass!2026\""));
+
         DatabaseConfig rootCfg = new DatabaseConfig();
         rootCfg.setEngine("redis");
         rootCfg.setPort(6400);
@@ -130,9 +142,13 @@ public class RedisEngineTest {
         rootCfg.setPassword(secretPw.toCharArray());
         Path rootConf = tempDir.resolve("redis_root.conf");
         RedisEngine.writeRedisConf(rootConf, tempDir.resolve("data"), rootCfg, null, null, 6);
-        String rootText = Files.readString(rootConf, StandardCharsets.UTF_8);
-        assertTrue(rootText.contains("user default off resetpass"));
-        assertTrue(rootText.contains("user root on #" + expectedHash + " ~* +@all"));
+        String rootDisk = Files.readString(rootConf, StandardCharsets.UTF_8);
+        assertFalse(rootDisk.contains(secretPw));
+        assertTrue(rootDisk.contains("user default off resetpass"));
+        StringBuilder rootRuntime = new StringBuilder();
+        RedisEngine.writeRuntimeRedisConf(rootRuntime, tempDir.resolve("data"), rootCfg, null, null, 6);
+        assertTrue(rootRuntime.toString().contains("user default off resetpass"));
+        assertTrue(rootRuntime.toString().contains("user root on resetpass \">My\\\"Weird\\\\Pass!2026\" ~* +@all"));
     }
 
     @Test

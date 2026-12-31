@@ -71,7 +71,7 @@ ssl-key = "" # Optional custom server key PEM path
 
 ### ⚡ Redis / Valkey Support
 Each `[database.<name>]` can independently use `engine = "redis"` or `engine = "valkey"`:
-- **Authentication:** On Redis/Valkey 6+, passwords are stored in `redis.conf` as **SHA-256 ACL hashes** (`#<sha256>`, never plaintext) with `user default off` when using a dedicated username. On Redis 5.x (portable Windows bundle), DBC falls back to `requirepass`.
+- **Authentication:** Credentials (ACL users on Redis/Valkey 6+ with `user default off` for dedicated usernames, or `requirepass` on Redis 5.x) are supplied **in-memory via `stdin` (`redis-server -`)** at startup so `databases/<name>/redis.conf` on disk never stores plaintext passwords or password hashes.
 - **Backups:** Running `backup` triggers an authenticated RESP `SAVE` snapshot and archives `dump.rdb` into the standard **AES-256 encrypted `.zip`** format with local rotation and Google Drive / SFTP uploads.
 - **TLS 1.3 & mTLS:** Works out of the box on **Linux & macOS** (both portable Redis 6.2 and system Valkey/Redis). On **Windows**, the portable Redis 5.0 binary is built without TLS, so `ssl = true` requires a TLS-capable Redis 6+ or Valkey binary.
 - **Safety:** DBC refuses to start a Redis/Valkey database over an existing MariaDB `mysql/` directory (and vice versa).
